@@ -8,6 +8,7 @@
 //!
 //! Requires the `pcap-analysis` feature flag and libpcap-dev at build time.
 
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
@@ -161,6 +162,7 @@ fn run_decode(file: PathBuf, json: bool) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("Failed to open {:?}: {}", file, e))?;
 
     let mut pkt_num: u64 = 0;
+    let mut out = io::BufWriter::new(io::stdout().lock());
 
     while let Ok(packet) = cap.next_packet() {
         // Peel Ethernet / IP / UDP headers. Skip malformed frames.
@@ -190,9 +192,10 @@ fn run_decode(file: PathBuf, json: bool) -> anyhow::Result<()> {
                 len: payload.len(),
                 detail,
             };
-            println!("{}", serde_json::to_string(&record)?);
+            writeln!(out, "{}", serde_json::to_string(&record)?)?;
         } else {
-            println!(
+            writeln!(
+                out,
                 "#{:<6}  {:<12}  src={:<5}  dst={:<5}  len={:<5}  {}",
                 pkt_num,
                 protocol,
@@ -200,10 +203,11 @@ fn run_decode(file: PathBuf, json: bool) -> anyhow::Result<()> {
                 dst_port,
                 payload.len(),
                 detail
-            );
+            )?;
         }
     }
 
+    out.flush()?;
     eprintln!("decode: {} UDP packets processed", pkt_num);
     Ok(())
 }
@@ -341,33 +345,39 @@ fn run_stats(file: PathBuf) -> anyhow::Result<()> {
         (avg, jitter)
     };
 
-    println!("Session Duration:   {:.3}s", duration_secs);
-    println!("Total Packets:      {}", s.total_packets);
-    println!("Protocol Breakdown:");
-    println!(
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    writeln!(out, "Session Duration:   {:.3}s", duration_secs)?;
+    writeln!(out, "Total Packets:      {}", s.total_packets)?;
+    writeln!(out, "Protocol Breakdown:")?;
+    writeln!(
+        out,
         "  PTP:              {} ({:.1}%)",
         ptp_total,
         ptp_total as f64 / total * 100.0
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  SPTP:             {} ({:.1}%)",
         sptp_total,
         sptp_total as f64 / total * 100.0
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  RTP/BEDE:         {} ({:.1}%)",
         rtp_total,
         rtp_total as f64 / total * 100.0
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "  Unknown:          {} ({:.1}%)",
         unknown_total,
         unknown_total as f64 / total * 100.0
-    );
-    println!("RTP Statistics:");
-    println!("  Sequence gaps:    {}", s.rtp_seq_gaps);
-    println!("  Avg inter-packet: {:.2}ms", avg_inter_us / 1000.0);
-    println!("  Jitter (avg):     {:.1}us", jitter_us);
+    )?;
+    writeln!(out, "RTP Statistics:")?;
+    writeln!(out, "  Sequence gaps:    {}", s.rtp_seq_gaps)?;
+    writeln!(out, "  Avg inter-packet: {:.2}ms", avg_inter_us / 1000.0)?;
+    writeln!(out, "  Jitter (avg):     {:.1}us", jitter_us)?;
+    out.flush()?;
 
     Ok(())
 }
@@ -407,9 +417,15 @@ fn run_audit(file: PathBuf, mapping: Option<PathBuf>) -> anyhow::Result<i32> {
         .map(beo_tools::anonymize::load_mapping)
         .transpose()?;
     let findings = beo_tools::anonymize::audit_file(&file, mapping.as_ref())?;
-    for finding in &findings {
-        println!("{finding}");
-    }
+    // A reader that stops early is not an error: stop printing, keep the findings-based exit code.
+    let printed = (|| -> anyhow::Result<()> {
+        let mut out = io::stdout().lock();
+        for finding in &findings {
+            writeln!(out, "{finding}")?;
+        }
+        Ok(())
+    })();
+    beo_tools::quiet_on_broken_pipe(printed)?;
     if findings.is_empty() {
         eprintln!("audit: no findings");
         Ok(0)
@@ -435,8 +451,8 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(2);
             }
         },
-        Commands::Decode { file, json } => run_decode(file, json),
-        Commands::Stats { file } => run_stats(file),
+        Commands::Decode { file, json } => beo_tools::quiet_on_broken_pipe(run_decode(file, json)),
+        Commands::Stats { file } => beo_tools::quiet_on_broken_pipe(run_stats(file)),
         Commands::Anonymize {
             input,
             output,

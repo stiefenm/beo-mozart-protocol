@@ -40,6 +40,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features "$FEATURES" -- -D warnings
 
+      - name: Rustdoc (beo-mozart, warnings denied)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p beo-mozart --no-deps --features tokio
+
   test:
     if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

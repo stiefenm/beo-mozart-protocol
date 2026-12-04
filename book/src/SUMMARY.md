@@ -12,6 +12,10 @@
 - [mDNS Service Advertising](protocols/mdns-services.md)
 - [Codec Details](protocols/codecs.md)
 
+# Library
+
+- [Using the beo-mozart library](library.md)
+
 # CLI Tools
 
 - [Overview](tools/README.md)

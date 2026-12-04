@@ -1,24 +1,29 @@
 //! mDNS service advertisement and JID generation.
 //!
-//! This module uses `mdns-sd` to advertise the two DNS-SD services that
-//! Beolink Multiroom speakers look for on the local network:
+//! This module uses `mdns-sd` to advertise the two DNS-SD services the library
+//! announces on the local network (code-derived):
 //!
 //! - `_beocore._tcp` on port 5222 — the XMPP control plane
 //! - `_bangolufsen._tcp` on port 80 — the REST API surface
 //!
-//! When a speaker discovers a new `_beocore._tcp` service, it reads the `jid`
-//! TXT record and initiates a TCP connection to port 5222. The full XMPP
-//! handshake then follows; see the [`xmpp`][crate::xmpp] module.
+//! In a live test (2026-12-01) a Beosound Level connected to port 5222 63 ms
+//! after the library's first announcement of the `_beocore._tcp` service
+//! (`docs/mdns-services.md`, section "Platform Limitation: avahi-daemon and
+//! Userspace mDNS"). Which TXT keys a speaker reads is not shown. The XMPP
+//! handshake follows the connection; see the [`xmpp`][crate::xmpp] module.
 //!
-//! The `ver` TXT record is the XEP-0115 Entity Capabilities hash. It must
-//! match the value used in disco#info responses — both are sourced from
-//! [`crate::xmpp::VER`] to guarantee consistency.
+//! The `ver` TXT value is the constant [`crate::xmpp::VER`] (code-derived).
+//! XEP-0115 defines `ver` as a hash over a disco#info identity and its
+//! features; the constant is not the hash of the library's own disco#info
+//! answer (see [`crate::xmpp::VER`] and `docs/mdns-services.md`, section
+//! "ver Hash Computation (XEP-0115)"). Whether a speaker compares the value
+//! is untested.
 //!
 //! ## Information disclosure
 //!
-//! mDNS advertisement is inherently visible to all devices on the LAN.
-//! This matches the protocol design: speakers need to discover peers
-//! by listening to multicast DNS announcements.
+//! mDNS advertisement is inherently visible to all devices on the LAN. The
+//! library announces by multicast DNS, so every host on the link can read the
+//! TXT records it advertises.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -56,9 +61,9 @@ pub fn generate_jid() -> String {
 
 /// Build TXT record key-value pairs for the `_beocore._tcp` service.
 ///
-/// The `ver` value is taken from [`crate::xmpp::VER`] — the same
-/// constant used in XMPP disco#info responses. This ensures the capability
-/// hash is consistent between mDNS discovery and XMPP negotiation.
+/// The `ver` value is taken from [`crate::xmpp::VER`]. That constant is not
+/// part of the library's disco#info answer and is not the XEP-0115 hash of it;
+/// see its documentation.
 ///
 /// Returns a vector of `(key, value)` string pairs suitable for passing to
 /// the `mdns-sd` [`ServiceInfo`] constructor.

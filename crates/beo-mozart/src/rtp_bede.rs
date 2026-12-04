@@ -34,9 +34,10 @@
 //!
 //! ## BEDE Extension
 //!
-//! The BEDE prefix `[0x03, 0xF9]` is a constant observed across all 7048 RTP
-//! packets in the reference session capture. The 8 bytes that follow encode the
-//! PTP nanosecond counter as a big-endian `u64`.
+//! The BEDE prefix `[0x03, 0xF9]` is constant across all 7,042 RTP packets of
+//! the shipped reference capture (`captures/session-lifecycle.pcap`); its
+//! meaning is not established (see [`BEDE_PREFIX`]). The 8 bytes that follow
+//! encode the PTP nanosecond counter as a big-endian `u64`.
 //!
 //! The async `run_rtp_sender` function (behind the `tokio` feature) drives the
 //! UDP send loop at 100 packets/second (10 ms frames).
@@ -54,11 +55,14 @@ use crate::clock::BridgeClock;
 /// Fixed size of the RTP header (12 bytes) + BEDE extension (20 bytes) = 32 bytes.
 pub const RTP_HEADER_SIZE: usize = 32;
 
-/// BEDE extension ID=1 prefix: constant across all captured packets.
+/// BEDE extension ID=1 prefix: constant `[0x03, 0xF9]` in all 7,042 packets of the
+/// shipped capture.
 ///
-/// Bytes 0-1 of the 10-byte PTP timestamp field in the BEDE extension.
-/// Per Dynastrom patent US10979757B2, this is a session-level segment counter.
-/// In practice it is constant at `[0x03, 0xF9]` across 7048 captured packets.
+/// Bytes 0-1 of the 10-byte PTP timestamp field in the BEDE extension. Its meaning
+/// is not established. Dynastrom patent US10979757B2 describes a segmented time (a
+/// segment number plus an audio presentation time), a similar structure, but
+/// whether this prefix is such a segment number is not shown (README, "The 0x03F9
+/// prefix").
 pub const BEDE_PREFIX: [u8; 2] = [0x03, 0xF9];
 
 /// RTP clock increment per 10 ms frame (1 MHz clock domain).
@@ -69,10 +73,13 @@ pub const RTP_CLOCK_INC: u64 = 10_000;
 /// Duration of one LC3plus HR frame in nanoseconds (10 ms).
 pub const PTP_NS_PER_FRAME: u64 = 10_000_000;
 
-/// Default volume byte observed in the reference capture.
+/// Default volume byte: `0x28` in all 7,042 packets of the shipped capture (the
+/// meaning as a volume level is an inference, README "RTP BEDE header extensions").
 pub const VOLUME_BYTE: u8 = 0x28;
 
-/// Default flags byte observed in the reference capture.
+/// Default flags byte (library default, code-derived). In the shipped capture the
+/// flags byte is `0x00` in 5,410 packets and `0x01` in one contiguous run of 1,632
+/// packets that covers the pause; the meaning of `0x01` is not established.
 pub const FLAGS_BYTE: u8 = 0x00;
 
 /// LC3plus HR payload type (PT=97).
@@ -222,8 +229,9 @@ pub fn initial_ptp_counter_ns(now_ns: u64, lead_ms: u32) -> u64 {
 /// - `ts`: RTP timestamp in 1 MHz domain (`ptp_counter_ns / 1000 as u32`)
 /// - `ssrc`: Synchronization source identifier (constant per session)
 /// - `ptp_ts`: 10-byte BEDE PTP timestamp from [`ns_to_ptp_bytes`] or [`compute_bede_ptp_bytes`]
-/// - `volume`: Volume byte (0x28 = 40 observed in reference capture)
-/// - `flags`: Flags byte (0x00 observed in reference capture)
+/// - `volume`: Volume byte (`0x28` = 40 in all 7,042 packets of the shipped capture)
+/// - `flags`: Flags byte (`0x00` in 5,410 packets of the shipped capture, `0x01` in
+///   one run of 1,632 packets that covers the pause)
 /// - `payload`: LC3plus HR encoded audio payload
 ///
 /// # Returns
@@ -443,7 +451,8 @@ where
     let mut consecutive_errors: u32 = 0;
     // Both RTP timestamp AND BEDE PTP bytes use a fixed-increment counter
     // instead of the live clock. This eliminates jitter from system timer
-    // imprecision. The reference implementation uses the same approach.
+    // imprecision (code-derived; the library's choice, not shown to be a
+    // speaker requirement).
     // The counter is seeded `lead_ms` ahead of the live clock so the RTP timestamp and
     // the BEDE playout value shift together (0 = no lead = default behaviour).
     let mut ptp_counter_ns: u64 = initial_ptp_counter_ns(clock.get_ptp_ns(), lead_ms);

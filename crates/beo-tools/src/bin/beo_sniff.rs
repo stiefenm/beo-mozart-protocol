@@ -7,6 +7,7 @@
 //!
 //! All subcommands use standard UDP sockets — no root/CAP_NET_RAW required.
 
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -121,6 +122,8 @@ fn run_ptp() -> anyhow::Result<()> {
     );
 
     let mut buf = [0u8; RECV_BUF];
+    // StdoutLock is line-buffered, so each packet line still appears at once.
+    let mut out = io::stdout().lock();
 
     loop {
         let (len, addr) = match socket.recv_from(&mut buf) {
@@ -144,13 +147,14 @@ fn run_ptp() -> anyhow::Result<()> {
         };
         let type_name = ptp_msg_type_name(msg_type);
         let elapsed_ms = start.elapsed().as_millis();
-        println!(
+        writeln!(
+            out,
             "+{:.3}s  PTP  {}  from {}  len={}",
             elapsed_ms as f64 / 1000.0,
             type_name,
             addr,
             len
-        );
+        )?;
 
         pkt_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -185,6 +189,8 @@ fn run_sptp() -> anyhow::Result<()> {
     );
 
     let mut buf = [0u8; RECV_BUF];
+    // StdoutLock is line-buffered, so each packet line still appears at once.
+    let mut out = io::stdout().lock();
 
     loop {
         let (len, addr) = match socket.recv_from(&mut buf) {
@@ -208,13 +214,14 @@ fn run_sptp() -> anyhow::Result<()> {
             0
         };
         let elapsed_ms = start.elapsed().as_millis();
-        println!(
+        writeln!(
+            out,
             "+{:.3}s  SPTP  seq={}  from {}  len={}",
             elapsed_ms as f64 / 1000.0,
             seq,
             addr,
             len
-        );
+        )?;
 
         pkt_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -249,6 +256,8 @@ fn run_rtp(port: u16) -> anyhow::Result<()> {
     );
 
     let mut buf = [0u8; RECV_BUF];
+    // StdoutLock is line-buffered, so each packet line still appears at once.
+    let mut out = io::stdout().lock();
 
     loop {
         let (len, addr) = match socket.recv_from(&mut buf) {
@@ -277,7 +286,8 @@ fn run_rtp(port: u16) -> anyhow::Result<()> {
         };
 
         let elapsed_ms = start.elapsed().as_millis();
-        println!(
+        writeln!(
+            out,
             "+{:.3}s  RTP  seq={}  ts={}  PT={}  from {}  len={}",
             elapsed_ms as f64 / 1000.0,
             seq,
@@ -285,7 +295,7 @@ fn run_rtp(port: u16) -> anyhow::Result<()> {
             pt,
             addr,
             len
-        );
+        )?;
 
         pkt_count.fetch_add(1, Ordering::Relaxed);
     }
@@ -300,11 +310,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
-    match cli.command {
+    beo_tools::quiet_on_broken_pipe(match cli.command {
         Commands::Ptp => run_ptp(),
         Commands::Sptp => run_sptp(),
         Commands::Rtp { port } => run_rtp(port),
-    }
+    })
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────

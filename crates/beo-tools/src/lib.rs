@@ -12,6 +12,30 @@ use mdns_sd::{ServiceDaemon, ServiceEvent};
 #[cfg(feature = "pcap-analysis")]
 pub mod anonymize;
 
+// ── Closed-pipe handling ──────────────────────────────────────────────────────
+
+/// Whether `e`, or any error in its cause chain, is an [`std::io::Error`] of kind
+/// [`std::io::ErrorKind::BrokenPipe`].
+pub fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+/// Turn a closed-pipe failure into success and pass every other result through unchanged.
+///
+/// A reader that stops early (`head`, `grep -q`) is not an error of the tool: the
+/// output it wanted has been delivered. Only [`std::io::ErrorKind::BrokenPipe`] is
+/// swallowed; any other error still reaches the caller and the exit code.
+pub fn quiet_on_broken_pipe(result: anyhow::Result<()>) -> anyhow::Result<()> {
+    match result {
+        Err(e) if is_broken_pipe(&e) => Ok(()),
+        other => other,
+    }
+}
+
 // ── Speaker resolution ────────────────────────────────────────────────────────
 
 /// Resolve a target speaker's IP address from CLI flags.
@@ -1180,13 +1204,15 @@ pub fn sweep_stale_advertisers(_our_name: &str) -> usize {
     0
 }
 
-/// Advertise the two required mDNS services for Beolink Multiroom participation.
+/// Advertise the two mDNS services the library advertises for Beolink Multiroom participation
+/// (whether a speaker needs both is untested, see `docs/mdns-services.md`).
 ///
 /// First sweeps this user's stale beo-stream avahi publishers
 /// ([`sweep_stale_advertisers`]), then uses runtime detection to choose the best
 /// available strategy:
 /// 1. **Avahi** (`avahi-publish-service` on PATH): preferred on Linux with avahi-daemon
-///    because every beo-stream hardware run so far (UAT tests 11-15) used it. The
+///    because every beo-stream hardware run before 2026-12-01 used it, as
+///    `docs/mdns-services.md` states. The
 ///    children are verified: if one exits right after spawning (for example
 ///    avahi-daemon is not running) the failure is logged and strategy 2 is used instead.
 /// 2. **mdns-sd library**: cross-platform Rust fallback when avahi is not available or
@@ -1311,6 +1337,38 @@ fn spawn_avahi_services(our_jid: &str, our_name: &str) -> anyhow::Result<Vec<std
 
 #[cfg(test)]
 mod tests {
+
+    // ── Closed-pipe handling ─────────────────────────────────────────────────
+
+    #[test]
+    fn quiet_on_broken_pipe_swallows_broken_pipe() {
+        let e = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert!(super::quiet_on_broken_pipe(Err(e)).is_ok());
+    }
+
+    #[test]
+    fn quiet_on_broken_pipe_keeps_other_errors() {
+        let e = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(super::quiet_on_broken_pipe(Err(e)).is_err());
+    }
+
+    #[test]
+    fn quiet_on_broken_pipe_finds_wrapped_broken_pipe() {
+        use anyhow::Context as _;
+        let e = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            .context("writing the record");
+        assert!(super::is_broken_pipe(&e));
+        assert!(super::quiet_on_broken_pipe(Err(e)).is_ok());
+        let other = Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context("writing the record")
+            .unwrap_err();
+        assert!(!super::is_broken_pipe(&other));
+    }
+
+    #[test]
+    fn quiet_on_broken_pipe_passes_ok() {
+        assert!(super::quiet_on_broken_pipe(Ok(())).is_ok());
+    }
 
     // ── Terminal-aware progress ──────────────────────────────────────────────
 

@@ -52,11 +52,11 @@ pub const PTP_EVENT_PORT: u16 = 3319;
 /// PTP general port (Follow_Up, Delay_Resp).
 pub const PTP_GENERAL_PORT: u16 = 3320;
 
-/// Fallback PTP epoch (nanoseconds) used when no existing grandmaster can be
-/// observed on the network. Matches the reference leader (beocore-leader),
-/// which runs a fixed ~1500 s epoch and wins BMCA as grandmaster. Only used
-/// when the network has no active PTP grandmaster to adopt an epoch from, so
-/// there is no competing clock domain to jump.
+/// Fallback PTP epoch (nanoseconds): 1500 s. Used only when no grandmaster Sync
+/// is seen within 5 s, so there is no competing clock domain to jump. This
+/// fallback is untested on hardware (README, section 2; docs/ptp-clock.md,
+/// "Epoch Adoption"). The grandmaster clock in the reference capture reads 1,520 s
+/// at its start; what that value counts is not established.
 pub const DEFAULT_EPOCH_NS: u64 = 1_500 * 1_000_000_000;
 
 /// Map a PTP message type nibble (lower 4 bits of byte\[0\]) to its IEEE 1588-2008 name.
@@ -83,7 +83,8 @@ pub fn ptp_msg_type_name(msg_type: u8) -> &'static str {
 pub struct PtpAnnounceInfo {
     /// Source clock identity from sourcePortIdentity (bytes \[20..28\]).
     pub clock_id: [u8; 8],
-    /// Priority1 field (byte 47) — IEEE default is 128.
+    /// Priority1 field (byte 47). The IEEE 1588 default is 128; the Emerge in the
+    /// reference capture announces 126.
     pub priority1: u8,
     /// Origin timestamp in whole seconds (6-byte big-endian field at \[34..40\]).
     pub epoch_seconds: u64,
@@ -206,8 +207,10 @@ pub fn build_ptp_follow_up(seq: u16, timestamp_ns: u64) -> [u8; 44] {
 
 /// Build a 64-byte PTP v2 Announce message.
 ///
-/// Sent every 2 seconds to 224.0.0.107:3319 for BMCA advertisement.
-/// The `priority1` field is set to 128 (IEEE 1588 default).
+/// Sent every 2 seconds to 224.0.0.107:3320 (the general port, as in the
+/// reference capture) for BMCA advertisement.
+/// The `priority1` field is set to 0, the lowest value (see the comment in the
+/// builder for the evidence level).
 ///
 /// The Announce body (bytes 44..64) contains the clockQuality and
 /// grandmaster identity fields per IEEE 1588-2008 §13.5.
@@ -216,7 +219,7 @@ pub fn build_ptp_follow_up(seq: u16, timestamp_ns: u64) -> [u8; 44] {
 /// |-------|--------|-------|
 /// | byte\[0\] | 0 | 0x0B (Announce) |
 /// | utcOffset | 44..46 | 0 |
-/// | priority1 | 47 | 128 |
+/// | priority1 | 47 | 0 |
 /// | clockClass | 48 | 248 |
 /// | clockAccuracy | 49 | 0xFE |
 /// | offsetScaledLogVariance | 50..52 | 0xFFFF |
@@ -240,9 +243,11 @@ pub fn build_ptp_announce(seq: u16, timestamp_ns: u64) -> [u8; 64] {
     // Announce body — IEEE 1588-2008 §13.5
     // bytes 44..46: currentUtcOffset = 0
     msg[44..46].copy_from_slice(&0u16.to_be_bytes());
-    // byte 47: grandmasterPriority1 = 128 (IEEE default)
-    // Priority1 = 0 wins BMCA against speakers (which use 126+).
-    // Native speakers use Priority1=126; leader must use 0 to win BMCA.
+    // byte 47: grandmasterPriority1
+    // The library announces Priority1 0, the lowest value, which wins the IEEE 1588
+    // BMCA comparison against any higher Priority1 (spec-derived). The Emerge in the
+    // reference capture announces 126; a takeover against a speaker announcing a
+    // value below 126 was not tested (docs/ptp-clock.md, "BMCA Takeover").
     msg[47] = 0;
     // byte 48: clockClass = 248 (default, free-running)
     msg[48] = 248;
@@ -705,8 +710,10 @@ pub struct ObservedGrandmaster {
 /// want to stream to is often a slave, and a slave emits no Sync, so filtering
 /// on the target's IP times out whenever the target is a slave. We instead
 /// adopt whichever device currently drives the clock, then take over as
-/// grandmaster (Priority1 = 0) at the same epoch, so the speakers re-slave to
-/// us without a large clock jump.
+/// grandmaster (Priority1 = 0) at the same epoch, so that the library's clock
+/// continues the grandmaster's instead of jumping (code-derived; whether a
+/// speaker re-slaves cleanly is not established, docs/ptp-clock.md, "Epoch
+/// Adoption").
 ///
 /// Returns:
 /// - `Ok(Some(gm))` on the first valid Sync;

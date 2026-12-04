@@ -2,9 +2,10 @@
 //!
 //! This drives [`beo_mozart::session::Session::run_with_source`] end to end: the
 //! library's own mDNS advertisement, PTP master, SPTP responder, bidirectional
-//! XMPP handshake, heartbeat and RTP/BEDE sender. It is the harness for UAT
-//! test 16 (the library session path) and the first runnable demonstration of
-//! `run_with_source` for library users.
+//! XMPP handshake, heartbeat and RTP/BEDE sender. It is the runnable
+//! demonstration of `run_with_source` for library users. It was used for the
+//! Beosound Level run of 2026-12-01 recorded in docs/mdns-services.md (the
+//! session completed, with one Disconnect at the end of the source).
 //!
 //! # Usage
 //!
@@ -23,8 +24,11 @@
 //!   source ends and the session closes with a Disconnect.
 //! - If the speaker sends a Disconnect first, the run ends early and no
 //!   Disconnect is sent from our side.
-//! - The example binds UDP 319, 320 and 3195 and TCP 5222, so `beo-stream`
-//!   must not run at the same time.
+//! - The example uses UDP 3319, 3320 and 3195 and TCP 5222. It binds UDP 3319
+//!   (`PTP_EVENT_PORT`), UDP 3195 (`SPTP_PORT`) and TCP 5222, and sends PTP
+//!   general messages to port 3320 (`PTP_GENERAL_PORT`) from an ephemeral port;
+//!   the RTP sender also uses an ephemeral local port. `beo-stream` must not run
+//!   at the same time.
 //!
 //! # Output
 //!

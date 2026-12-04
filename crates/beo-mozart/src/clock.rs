@@ -1,9 +1,12 @@
 //! Beolink Multiroom clock module.
 //!
 //! Provides `BridgeClock`: a monotonic clock anchored to a caller-supplied
-//! epoch (nanoseconds). The epoch must be taken from the current PTP
+//! epoch (nanoseconds). The library takes the epoch from the current PTP
 //! grandmaster ([`ptp_master::observe_grandmaster_on`][crate::ptp_master])
-//! before each session — never hardcoded.
+//! before each session (code-derived) and falls back to
+//! [`ptp_master::DEFAULT_EPOCH_NS`][crate::ptp_master] when none is seen
+//! (fallback untested on hardware). Whether a speaker accepts a different
+//! epoch is not established (docs/ptp-clock.md, "Epoch Adoption").
 //!
 //! ## Clock domains
 //!
@@ -35,13 +38,15 @@ pub struct BridgeClock {
 impl BridgeClock {
     /// Create a new clock anchored to the given epoch.
     ///
-    /// `epoch_ns` must be the current PTP grandmaster's epoch in
-    /// nanoseconds, obtained via
+    /// The library passes the current PTP grandmaster's epoch in nanoseconds,
+    /// obtained via
     /// [`ptp_master::observe_grandmaster_on`][crate::ptp_master] (on
     /// [`ptp_master::PtpSockets`][crate::ptp_master]), or
     /// [`ptp_master::DEFAULT_EPOCH_NS`][crate::ptp_master] when none is
-    /// active. Do not use a wall-clock value — a speaker's epoch is its
-    /// uptime in nanoseconds and changes on every reboot.
+    /// seen (fallback untested on hardware). Whether a speaker accepts a
+    /// different epoch is not established (docs/ptp-clock.md, "Epoch
+    /// Adoption"); the capture shows a grandmaster clock of 1,520 s at its
+    /// start, and what that value counts is not established.
     pub fn new(epoch_ns: u64) -> Self {
         Self {
             epoch_ns,
@@ -74,8 +79,8 @@ impl BridgeClock {
 
     /// Encode a PTP nanosecond value as a 10-byte BEDE extension field.
     ///
-    /// The first two bytes are the constant `[0x03, 0xF9]` (verified across
-    /// 7048 RTP packets in the reference session capture). The remaining 8
+    /// The first two bytes are the constant `[0x03, 0xF9]` (constant in all
+    /// 7,042 RTP packets of the shipped reference capture). The remaining 8
     /// bytes are the nanosecond value as a big-endian `u64`.
     pub fn ns_to_ptp_bytes(ns: u64) -> [u8; 10] {
         let ns_bytes = ns.to_be_bytes();
