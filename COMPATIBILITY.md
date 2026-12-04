@@ -11,6 +11,7 @@ form. It requires the output of `beo-discover scan --json`.
 |--------|-------|----------|----------------|-------------|--------|--------|-------|
 | Beosound Level | 6476 | 6.2.0.44 (pcap, 2026-06-13); 6.5.0.26 (advertised 2026-11-30, the day before the live runs of 2026-12-01) | not recorded | pcap + live | ✅ | maintainer testing | Leader in the reference capture. Live: library sessions with audible output on 2026-11-29 and 2026-12-01 (mono, stereo and piped streams clean on 2026-12-01) |
 | Beosound Emerge | 2738 | 6.2.0.44 (pcap, 2026-06-13); 6.5.0.26 (live, 2026-11-30) | not recorded | pcap + live | ✅ | maintainer testing | Listener in the reference capture. Live (2026-11-30): library session established, the speaker's REST API reported playback started, and the maintainer confirmed audible output by ear |
+| Beosound Level | 6476 | 6.5.0.26 (reported 2026-12-04) | | beo-discover | ❓ | [#1](https://github.com/stiefenm/beo-mozart-protocol/issues/1) | Report-path dry run by the maintainer. Reported as Working, but only mDNS discovery was tested, so no session or audio is claimed |
 
 The Firmware column gives the `fv` value of the speaker's mDNS record and where it comes
 from: the reference capture holds `fv=6.2.0.44` for both speakers (recorded 2026-06-13),
