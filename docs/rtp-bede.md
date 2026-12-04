@@ -335,40 +335,81 @@ session is not seen in the reference capture (see Open Questions).
 
 ### Render Delay Compensation
 
-Not shown by the reference capture: it has no `_beocore._tcp` mDNS record and
-no negotiation exchange, and the `_bangolufsen._tcp` TXT records in it have no
-`renderDelayMs` key. What is recorded: a live scan of a Beosound Level on
-2026-11-30 (firmware 6.5.0.26) read `renderDelayMs=12` from its `_beocore._tcp`
-TXT record. The record of a Beosound Emerge was not read in any test of this
-project; the 17 ms of earlier notes is not traced. No test of this project
-measured what a speaker does with the offset. The description below is the
-design of the `beo-mozart` library (code-derived).
+**The native leader.** In the reference capture (Beosound Level leading,
+Beosound Emerge listening) the BEDE ID=1 value (bytes 19-26, 64-bit
+nanoseconds) is the leader's own SPTP clock at send time minus about 4 ms:
+-4.56 ms against the Sync values and -4.14 ms against the Follow_Up values (SPTP
+carries `(sec << 32) | ns` on UDP 3195, see [sptp-clock.md](sptp-clock.md)).
+Both figures are given because which event the Sync value marks is not
+established. The method is a minimum-delay envelope: per 5 s window, the largest
+(stamp minus capture time) over the RTP packets minus the largest (SPTP value
+minus capture time) over the Sync, or the Follow_Up, messages. Keeping the
+least-delayed packet of each stream cancels the network delay, assuming RTP and
+SPTP share the same minimum path delay. The offset is constant over the session:
+13 of 15 five-second windows lie within -4.63 to -4.47 ms against Sync (the other
+two read -3.37 ms at 40 s and -4.30 ms at 65 s) with no trend, and the BEDE
+slope against capture time (0.99994) matches the slope of a linear fit of the
+Sync values (0.99995). The stamp carries no `renderDelayMs` and is not pushed
+ahead by a buffer: it is behind the clock, not ahead of it. Why the leader
+stamps about 4 ms behind its clock is not determined (see Open Questions). Five
+further native captures, which are not published, show the same offset without
+drift.
 
-The library can add a `renderDelayMs` forward offset to the PTP timestamp in the
-BEDE extension (`compute_bede_ptp_bytes`):
+**Reproduce.** `python3 -I tools/bede_lead.py captures/session-lifecycle.pcap`
+prints the figures above in its two "envelope lead" lines (sign: stamp minus
+clock, negative means the stamp is behind). The point comparison in
+[sptp-clock.md](sptp-clock.md#relationship-to-rtp-ptp-timestamps) (median
+6.6 ms) includes each packet's network delay and the 10 ms frame step, which the
+envelope removes.
+
+**Late arrival and the listener's playout point.** Packets reach the capture up
+to about 251 ms after their stamp against the Sync fit (about 255 ms against the
+nearest preceding Sync; frame 6292). A listener that played each packet at its
+stamp could not have played those packets, so the listener plays at stamp + L,
+where L is the speaker's own choice. L is not on the wire: no byte of the
+reference capture contains a delay, latency or buffer field name, the library's
+XMPP stanzas carry none, and the capture does not contain the negotiation
+exchange. If every packet was played (the session was reported smooth when
+listening, which was not measured), L is at least about 250 ms. L was not
+measured, and the capture point is not recorded.
+
+**`renderDelayMs`.** The `_beocore._tcp` TXT record advertises 12 on a Beosound
+Level (live scan 2026-11-30, firmware 6.5.0.26) and 17 on a Beosound Emerge
+2738 (live `avahi-browse` 2026-12-04, firmware 6.5.0.26). No capture shows the
+value applied to the BEDE stamp; what a speaker uses it for is open (see Open
+Questions).
+
+**The `beo-mozart` library** (code-derived, plus one live test). The BEDE stamp
+is a counter seeded once at the clock reading plus `lead_ms` when the sender
+starts and advanced 10 ms per packet, so the stamp is the send time plus
+`lead_ms` while the 10 ms loop keeps pace:
 
 ```
-bede_ptp_ns = ptp_counter_ns + (renderDelayMs * 1_000_000)
+bede_ptp_ns = ptp_counter_ns + lead_ms * 1_000_000
 ```
 
-The intended workflow, as the library implements it:
-
-1. The **leader** takes the `renderDelayMs` value of the speaker's
-   `_beocore._tcp` mDNS TXT record (12 on the Level, as read on 2026-11-30). The
-   library's `XmppSessionInfo` field is documented that way; the XMPP session
-   code currently sets it to 0, so the library sends no offset today.
-2. The **leader** computes the BEDE PTP timestamp with the forward offset:
-   `bede_ptp_ns = current_ptp_ns + (renderDelayMs * 1_000_000)`
-3. The library's design assumes the speaker schedules playout at the BEDE
-   timestamp and does not add its own `renderDelayMs` again. Whether the
-   speaker adds it is not tested (see Open Questions).
-4. The library advertises `renderDelayMs=0` in its own `_beocore._tcp` mDNS
-   record, since it has no DAC/DSP pipeline of its own (code-derived,
-   `build_beocore_txt_records`).
-
-If a speaker did add its own render delay, an implementation that also adds it
-to the BEDE timestamp would shift playout by twice the delay. This is a
-consequence of the design above, not an observed failure.
+The deprecated render-delay term of `compute_bede_ptp_bytes` is always 0.
+`lead_ms` defaults to 0 and is the way to shift playout time: `beo-stream
+--lead-ms` or `BEO_LEAD_MS` (-1000 to 1000 ms); `SessionConfig::lead_ms` for
+`Session` (same range, default 0, a value outside it is an error and is never
+clamped); or `rtp_bede::run_rtp_sender_with_lead_signed` /
+`run_rtp_sender_with_stats_signed` for callers that drive the sender
+themselves. The unsigned `run_rtp_sender_with_lead` / `run_rtp_sender_with_stats`
+take a lead of 0 or more. A negative lead stamps each packet before its send
+time; the counter saturates at 0 (code-derived). The listener plays at stamp +
+L, so a lead of -X leaves a packet L - X instead of L to arrive. With X larger
+than L, packets arrive after their play time; the expected result is dropouts or
+silence. No negative lead has been sent to a speaker, so this is untested.
+`SessionConfig::lead_ms`, `MIN_LEAD_MS` and the `_signed` functions are newer
+than the `v0.1.0` tag. The render delay is always 0: the
+XMPP session code never reads a value from the speaker, and the render-delay
+fields and parameters are deprecated with no change in behaviour. Live test: a
+capture of a `beo-stream` session (lead 0) to a Beosound Level 6476, firmware
+6.5.0.26, on 2026-12-04, 3,560 packets, not published, puts the stamp -0.75 ms
+against the library's own SPTP replies (envelope), median -1.3 ms, with no
+drift. The library does not reproduce the native -4 ms, because its cause is
+unknown. The library advertises `renderDelayMs=0` in its own `_beocore._tcp`
+record (`build_beocore_txt_records`).
 
 ## Hex Dump: Real Packet from Capture
 
@@ -457,12 +498,25 @@ not shown.
 **Q: Which half of the 312-byte payload is the left channel?**
 The capture does not show it, and the two halves differ in 5,414 packets.
 
-**Q: Does a listener add its own `renderDelayMs` to the BEDE timestamp, and what
-does a Beosound Emerge advertise?**
-The reference capture holds no `renderDelayMs` value and no test of this
-project measured the offset. The Level's 12 ms is a live scan result (2026-11-30,
-firmware 6.5.0.26); the Emerge's 17 ms of earlier notes is not traced to a
-capture or a dated test.
+**Q: What playout offset L does each speaker model use?**
+Answered: the native leader does not add a render delay to the BEDE stamp; it
+stamps about 4 ms behind its own SPTP clock (see
+[Render Delay Compensation](#render-delay-compensation)). Open: the listener
+plays at stamp + L, and L is not on the wire and was not measured. If every late
+packet of the reference session was played, L is at least about 250 ms. L also
+bounds a negative lead: below -L, packets arrive after their play time, and how
+negative a lead a speaker tolerates was not measured.
+
+**Q: What does a speaker use `renderDelayMs` for?**
+Answered: a Beosound Emerge 2738 advertises 17 (live `avahi-browse` 2026-12-04,
+firmware 6.5.0.26), a Beosound Level 12 (2026-11-30). Open: no capture shows the
+value applied to the BEDE stamp, and what a speaker does with it was not
+measured.
+
+**Q: Why does the native leader stamp about 4 ms behind its SPTP clock?**
+The offset is constant over the reference session (-4.56 ms against Sync,
+-4.14 ms against Follow_Up), but the capture does not show its cause. The
+library stamps the send time and does not reproduce it.
 
 **Q: Does LPCM24 (PT=96) produce audio output in any known scenario?**
 An early, undated test (date and firmware not recorded) that sent LPCM24-encoded

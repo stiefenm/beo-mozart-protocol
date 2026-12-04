@@ -41,6 +41,30 @@
 //!
 //! The async `run_rtp_sender` function (behind the `tokio` feature) drives the
 //! UDP send loop at 100 packets/second (10 ms frames).
+//!
+//! ## Presentation timing
+//!
+//! The native leader stamps the BEDE ID=1 value at about its own SPTP clock minus
+//! about 4 ms (-4.56 ms against the Sync values, -4.14 ms against the Follow_Up
+//! values; minimum-delay envelope over the reference capture, constant over the
+//! session) and adds no render delay. This crate stamps a counter seeded at the
+//! clock plus `lead_ms` (a negative lead seeds it below the clock) and advanced
+//! 10 ms per packet (code-derived). Measured
+//! with a lead of 0 on 2026-12-04 against a Beosound Level 6476, firmware
+//! 6.5.0.26, the stamp is -0.75 ms against the sender's own SPTP replies
+//! (envelope) and -1.3 ms (median), with no drift. The crate does not reproduce
+//! the native -4 ms, because its cause is unknown.
+//!
+//! The listener plays at stamp + L. L is the speaker's own value: it is not on the
+//! wire and was not measured. The render-delay parameters of this module are
+//! deprecated (pass 0); the lead (`SessionConfig::lead_ms` for `Session`, `lead_ms`
+//! of `run_rtp_sender_with_lead_signed` or `run_rtp_sender_with_lead`, or
+//! `beo-stream --lead-ms`) is the way to shift playout time. `Session` uses
+//! `SessionConfig::lead_ms`, default 0. The lead ranges from [`MIN_LEAD_MS`] to
+//! [`MAX_LEAD_MS`]; a negative lead is untested on hardware.
+//!
+//! Reproduce the figures with `python3 -I tools/bede_lead.py <capture.pcap>`;
+//! details in docs/rtp-bede.md, Render Delay Compensation.
 
 use std::sync::atomic::AtomicU64;
 
@@ -162,8 +186,12 @@ pub fn compute_rtp_ts(ptp_counter_ns: u64) -> u32 {
 /// Compute the BEDE PTP bytes with an added render delay offset.
 ///
 /// Adds `render_delay_ms * 1_000_000` nanoseconds to `ptp_counter_ns`
-/// before encoding as a 10-byte BEDE extension field. This pre-compensates
-/// for the speaker's audio pipeline latency.
+/// before encoding as a 10-byte BEDE extension field.
+///
+/// **Deprecated parameter `render_delay_ms`:** the native leader adds no render
+/// delay to the BEDE stamp (docs/rtp-bede.md, Render Delay Compensation), and the
+/// sender always passes 0. Callers pass 0; to shift playout time, seed the counter
+/// with a lead via [`initial_ptp_counter_ns`].
 ///
 /// # Example
 ///
@@ -173,6 +201,8 @@ pub fn compute_rtp_ts(ptp_counter_ns: u64) -> u32 {
 /// let with_delay = compute_bede_ptp_bytes(10_000_000, 10);
 /// // 10 ms render delay adds 10_000_000 ns
 /// assert_ne!(without_delay, with_delay);
+/// // A render delay of 0 (the only value the sender uses) adds nothing
+/// assert_eq!(compute_bede_ptp_bytes(10_000_000, 0), without_delay);
 /// ```
 pub fn compute_bede_ptp_bytes(ptp_counter_ns: u64, render_delay_ms: u32) -> [u8; 10] {
     let offset_ns = ptp_counter_ns + render_delay_ms as u64 * 1_000_000;
@@ -181,10 +211,34 @@ pub fn compute_bede_ptp_bytes(ptp_counter_ns: u64, render_delay_ms: u32) -> [u8;
 
 /// Sanity limit, in milliseconds, for the optional playout lead.
 ///
-/// This matches the `[0, 1000]` range already applied to `render_delay_ms`. It is a
-/// guard against typos, **not** a measured hardware limit: how large a lead a speaker's
-/// scheduling window accepts has not been measured.
+/// This matches the `[0, 1000]` range of the legacy render-delay clamp (the
+/// render-delay value is deprecated and always 0). It is a guard against typos,
+/// **not** a measured hardware limit: how large a lead a speaker's scheduling window
+/// accepts has not been measured. `beo-stream --lead-ms` and
+/// [`SessionConfig::lead_ms`](crate::session::SessionConfig::lead_ms) accept
+/// [`MIN_LEAD_MS`] to `MAX_LEAD_MS` and reject anything outside, never clamped.
 pub const MAX_LEAD_MS: u32 = 1000;
+
+/// Lower sanity limit, in milliseconds, for the optional playout lead.
+///
+/// Symmetric with [`MAX_LEAD_MS`], and like it a guard against typos, **not** a
+/// measured hardware limit.
+///
+/// A lead of -X stamps each packet X ms before its send time (code-derived). The
+/// speaker plays at stamp + L. L is the speaker's own value: it is not on the wire
+/// and was not measured; if every late packet of the reference session was played,
+/// L is at least about 250 ms (docs/rtp-bede.md, Render Delay Compensation). A lead
+/// of -X therefore leaves a packet L - X instead of L to arrive.
+///
+/// A negative lead larger in magnitude than L makes packets arrive after their play
+/// time. The expected result is dropouts or silence; this is **untested**, because
+/// no negative lead has been sent to a speaker. For comparison, the native leader of
+/// the reference capture stamps about 4 ms behind its own SPTP clock.
+///
+/// `beo-stream --lead-ms` and
+/// [`SessionConfig::lead_ms`](crate::session::SessionConfig::lead_ms) reject values
+/// below it; they are never clamped.
+pub const MIN_LEAD_MS: i32 = -1000;
 
 /// Starting value for the sender's fixed-increment `ptp_counter_ns`, with an optional
 /// playout lead.
@@ -200,9 +254,18 @@ pub const MAX_LEAD_MS: u32 = 1000;
 ///
 /// `lead_ms == 0` returns `now_ns` unchanged, which is the default behaviour.
 ///
+/// The BEDE stamp is therefore the send time plus `lead_ms` while the 10 ms send loop
+/// keeps pace (code-derived). A lead of 0 matches the native leader, which does not
+/// stamp ahead of its clock: measured with a lead of 0 on 2026-12-04 against a
+/// Beosound Level 6476, firmware 6.5.0.26, the stamp is -0.75 ms against the sender's
+/// own SPTP replies (envelope), with no drift (docs/rtp-bede.md, Render Delay
+/// Compensation).
+///
 /// **Unverified tunable.** The lead is opt-in. In six alternating 0 ms / 250 ms runs
 /// against a Beosound Level on 2026-11-30 it had no clear effect on the onset stutter,
 /// so whether it reduces audible stutter on real hardware remains unverified.
+///
+/// For a negative lead use [`initial_ptp_counter_ns_signed`].
 ///
 /// # Example
 ///
@@ -212,7 +275,43 @@ pub const MAX_LEAD_MS: u32 = 1000;
 /// assert_eq!(initial_ptp_counter_ns(5_000_000_000, 250), 5_250_000_000);
 /// ```
 pub fn initial_ptp_counter_ns(now_ns: u64, lead_ms: u32) -> u64 {
-    now_ns.saturating_add(u64::from(lead_ms) * 1_000_000)
+    seed_ptp_counter_ns(now_ns, i64::from(lead_ms))
+}
+
+/// Starting value for the sender's `ptp_counter_ns`, with a signed playout lead.
+///
+/// Seeds the counter like [`initial_ptp_counter_ns`], but the lead may be negative.
+/// For a lead of 0 or more the result equals [`initial_ptp_counter_ns`].
+///
+/// A negative lead starts the counter `|lead_ms|` ms behind the clock reading, so
+/// every BEDE stamp is the send time minus `|lead_ms|` while the 10 ms send loop keeps
+/// pace (code-derived). The seed saturates at 0: if the clock reads less than
+/// `|lead_ms|`, the seed is 0 and the effective lead is smaller in magnitude than
+/// requested.
+///
+/// `lead_ms` is **not** range-checked here; keep it within [`MIN_LEAD_MS`] to
+/// [`MAX_LEAD_MS`].
+///
+/// **Unverified tunable.** A negative lead has never been sent to a speaker (see
+/// [`MIN_LEAD_MS`]).
+///
+/// # Example
+///
+/// ```
+/// use beo_mozart::rtp_bede::initial_ptp_counter_ns_signed;
+/// assert_eq!(initial_ptp_counter_ns_signed(5_000_000_000, 250), 5_250_000_000);
+/// assert_eq!(initial_ptp_counter_ns_signed(5_000_000_000, -250), 4_750_000_000);
+/// // Saturates at 0 instead of wrapping.
+/// assert_eq!(initial_ptp_counter_ns_signed(100_000_000, -250), 0);
+/// ```
+pub fn initial_ptp_counter_ns_signed(now_ns: u64, lead_ms: i32) -> u64 {
+    seed_ptp_counter_ns(now_ns, i64::from(lead_ms))
+}
+
+// The single place where the lead arithmetic lives: every public seed and sender
+// function, signed or unsigned, goes through it (saturating, never wraps or panics).
+fn seed_ptp_counter_ns(now_ns: u64, lead_ms: i64) -> u64 {
+    now_ns.saturating_add_signed(lead_ms.saturating_mul(1_000_000))
 }
 
 /// Build a complete RTP/BEDE audio packet.
@@ -323,6 +422,10 @@ pub const MAX_CONSECUTIVE_SEND_ERRORS: u32 = 300;
 /// Equivalent to [`run_rtp_sender_with_lead`] with a playout lead of 0 ms.
 /// Like that function it tolerates transient send errors (see
 /// [`run_rtp_sender_with_stats`]).
+///
+/// **Deprecated parameter `render_delay_ms`:** always pass 0. It is kept for API
+/// compatibility; the native leader adds no render delay to the BEDE stamp. Use
+/// `lead_ms` of [`run_rtp_sender_with_lead`] to shift playout time.
 #[cfg(feature = "tokio")]
 pub async fn run_rtp_sender<F>(
     socket: &tokio::net::UdpSocket,
@@ -356,11 +459,15 @@ where
 ///
 /// `lead_ms` is **not** range-checked here; callers should keep it within
 /// [`MAX_LEAD_MS`]. It is an unverified tunable: its effect on audible stutter has not
-/// been confirmed on hardware.
+/// been confirmed on hardware. For a negative lead use [`run_rtp_sender_with_lead_signed`].
 ///
 /// **Behaviour change:** a transient `send_to` failure no longer aborts the stream. It is
 /// logged and skipped; only [`MAX_CONSECUTIVE_SEND_ERRORS`] failures in a row end the run
 /// with an error. Use [`run_rtp_sender_with_stats`] to observe the counts.
+///
+/// **Deprecated parameter `render_delay_ms`:** always pass 0. It is kept for API
+/// compatibility; the native leader adds no render delay to the BEDE stamp. Use
+/// `lead_ms` to shift playout time.
 #[cfg(feature = "tokio")]
 pub async fn run_rtp_sender_with_lead<F>(
     socket: &tokio::net::UdpSocket,
@@ -388,6 +495,52 @@ where
     .await
 }
 
+/// Async RTP sender loop with a signed playout lead (requires `tokio` feature).
+///
+/// Identical to [`run_rtp_sender_with_lead`] except that `lead_ms` is signed: the
+/// counter feeding both the RTP timestamp and the BEDE playout value starts `lead_ms`
+/// away from the live clock (see [`initial_ptp_counter_ns_signed`]). A negative lead
+/// stamps each packet before its send time, saturating at 0; it is untested on hardware
+/// (see [`MIN_LEAD_MS`]). For a lead of 0 or more the output is byte-for-byte what
+/// [`run_rtp_sender_with_lead`] produces (same core).
+///
+/// `lead_ms` is **not** range-checked here; callers should keep it within
+/// [`MIN_LEAD_MS`] to [`MAX_LEAD_MS`].
+///
+/// A transient `send_to` failure is logged and skipped; only
+/// [`MAX_CONSECUTIVE_SEND_ERRORS`] failures in a row end the run with an error. Use
+/// [`run_rtp_sender_with_stats_signed`] to observe the counts.
+///
+/// **Deprecated parameter `render_delay_ms`:** always pass 0. It is kept for API
+/// compatibility; the native leader adds no render delay to the BEDE stamp. Use
+/// `lead_ms` to shift playout time.
+#[cfg(feature = "tokio")]
+pub async fn run_rtp_sender_with_lead_signed<F>(
+    socket: &tokio::net::UdpSocket,
+    target: std::net::SocketAddr,
+    clock: Arc<BridgeClock>,
+    render_delay_ms: u32,
+    lead_ms: i32,
+    ssrc: u32,
+    payload_source: F,
+) -> Result<(), crate::BeoMozartError>
+where
+    F: FnMut() -> Vec<u8>,
+{
+    let stats = RtpSenderStats::default();
+    run_rtp_sender_with_stats_signed(
+        socket,
+        target,
+        clock,
+        render_delay_ms,
+        lead_ms,
+        ssrc,
+        payload_source,
+        &stats,
+    )
+    .await
+}
+
 /// Async RTP sender loop that publishes live counters (requires `tokio` feature).
 ///
 /// Same loop as [`run_rtp_sender_with_lead`], additionally updating `stats`:
@@ -397,7 +550,11 @@ where
 /// slot** (sequence number, RTP timestamp and PTP counter advance exactly as for a sent
 /// packet) so the timeline stays regular. After [`MAX_CONSECUTIVE_SEND_ERRORS`]
 /// consecutive failures the function returns [`crate::BeoMozartError::Io`] with the last
-/// error.
+/// error. For a negative lead use [`run_rtp_sender_with_stats_signed`].
+///
+/// **Deprecated parameter `render_delay_ms`:** always pass 0. It is kept for API
+/// compatibility; the native leader adds no render delay to the BEDE stamp. Use
+/// `lead_ms` to shift playout time.
 #[cfg(feature = "tokio")]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_rtp_sender_with_stats<F>(
@@ -418,7 +575,56 @@ where
         target,
         clock,
         render_delay_ms,
-        lead_ms,
+        i64::from(lead_ms),
+        ssrc,
+        payload_source,
+        stats,
+        MAX_CONSECUTIVE_SEND_ERRORS,
+    )
+    .await
+}
+
+/// Async RTP sender loop with a signed playout lead that publishes live counters
+/// (requires `tokio` feature).
+///
+/// Same loop and counters as [`run_rtp_sender_with_stats`] except that `lead_ms` is
+/// signed (see [`initial_ptp_counter_ns_signed`]). A negative lead stamps each packet
+/// before its send time, saturating at 0; it is untested on hardware (see
+/// [`MIN_LEAD_MS`]). For a lead of 0 or more the output is byte-for-byte what
+/// [`run_rtp_sender_with_stats`] produces (same core).
+///
+/// A successful send increments [`RtpSenderStats::sent`]; a failed send increments
+/// [`RtpSenderStats::send_errors`] and consumes its 10 ms slot. After
+/// [`MAX_CONSECUTIVE_SEND_ERRORS`] consecutive failures the function returns
+/// [`crate::BeoMozartError::Io`] with the last error.
+///
+/// `lead_ms` is **not** range-checked here; callers should keep it within
+/// [`MIN_LEAD_MS`] to [`MAX_LEAD_MS`].
+///
+/// **Deprecated parameter `render_delay_ms`:** always pass 0. It is kept for API
+/// compatibility; the native leader adds no render delay to the BEDE stamp. Use
+/// `lead_ms` to shift playout time.
+#[cfg(feature = "tokio")]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_rtp_sender_with_stats_signed<F>(
+    socket: &tokio::net::UdpSocket,
+    target: std::net::SocketAddr,
+    clock: Arc<BridgeClock>,
+    render_delay_ms: u32,
+    lead_ms: i32,
+    ssrc: u32,
+    payload_source: F,
+    stats: &RtpSenderStats,
+) -> Result<(), crate::BeoMozartError>
+where
+    F: FnMut() -> Vec<u8>,
+{
+    run_rtp_sender_inner(
+        socket,
+        target,
+        clock,
+        render_delay_ms,
+        i64::from(lead_ms),
         ssrc,
         payload_source,
         stats,
@@ -434,7 +640,7 @@ async fn run_rtp_sender_inner<F>(
     target: std::net::SocketAddr,
     clock: Arc<BridgeClock>,
     render_delay_ms: u32,
-    lead_ms: u32,
+    lead_ms: i64,
     ssrc: u32,
     mut payload_source: F,
     stats: &RtpSenderStats,
@@ -453,10 +659,11 @@ where
     // instead of the live clock. This eliminates jitter from system timer
     // imprecision (code-derived; the library's choice, not shown to be a
     // speaker requirement).
-    // The counter is seeded `lead_ms` ahead of the live clock so the RTP timestamp and
-    // the BEDE playout value shift together (0 = no lead = default behaviour).
-    let mut ptp_counter_ns: u64 = initial_ptp_counter_ns(clock.get_ptp_ns(), lead_ms);
-    if lead_ms > 0 {
+    // The counter is seeded `lead_ms` away from the live clock (ahead for a positive
+    // lead, behind for a negative one, saturating at 0) so the RTP timestamp and the
+    // BEDE playout value shift together (0 = no lead = default behaviour).
+    let mut ptp_counter_ns: u64 = seed_ptp_counter_ns(clock.get_ptp_ns(), lead_ms);
+    if lead_ms != 0 {
         info!("RTP: playout lead {} ms (unverified tunable)", lead_ms);
     }
     let mut rtp_ts = compute_rtp_ts(ptp_counter_ns);
@@ -859,6 +1066,87 @@ mod tests {
         );
     }
 
+    // ── Signed playout lead (negative lead untested on hardware) ─────────────
+
+    #[test]
+    fn test_lead_bounds_are_symmetric() {
+        assert_eq!(MIN_LEAD_MS, -1000);
+        assert_eq!(MAX_LEAD_MS, 1000);
+        assert_eq!(i64::from(MIN_LEAD_MS), -i64::from(MAX_LEAD_MS));
+    }
+
+    #[test]
+    fn test_signed_counter_zero_lead_is_identity() {
+        for now in [0u64, 1, 5_000_000_000, u64::MAX] {
+            assert_eq!(initial_ptp_counter_ns_signed(now, 0), now);
+        }
+    }
+
+    #[test]
+    fn test_signed_counter_matches_unsigned_for_non_negative_leads() {
+        for lead in [0u32, 1, 250, 1000] {
+            assert_eq!(
+                initial_ptp_counter_ns_signed(5_000_000_000, lead as i32),
+                initial_ptp_counter_ns(5_000_000_000, lead),
+                "lead {lead}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_signed_counter_subtracts_negative_lead() {
+        assert_eq!(
+            initial_ptp_counter_ns_signed(5_000_000_000, -1),
+            4_999_000_000
+        );
+        assert_eq!(
+            initial_ptp_counter_ns_signed(5_000_000_000, -250),
+            4_750_000_000
+        );
+        assert_eq!(
+            initial_ptp_counter_ns_signed(5_000_000_000, MIN_LEAD_MS),
+            4_000_000_000
+        );
+    }
+
+    #[test]
+    fn test_signed_counter_saturates_at_zero_and_max() {
+        // A clock reading below |lead| saturates at 0 instead of wrapping.
+        assert_eq!(initial_ptp_counter_ns_signed(0, -1), 0);
+        assert_eq!(initial_ptp_counter_ns_signed(100_000_000, -250), 0);
+        assert_eq!(initial_ptp_counter_ns_signed(250_000_000, -250), 0);
+        assert_eq!(initial_ptp_counter_ns_signed(250_000_001, -250), 1);
+        assert_eq!(initial_ptp_counter_ns_signed(0, i32::MIN), 0);
+        // And a large positive lead saturates at u64::MAX.
+        assert_eq!(initial_ptp_counter_ns_signed(u64::MAX - 10, 1), u64::MAX);
+        assert_eq!(initial_ptp_counter_ns_signed(u64::MAX, i32::MAX), u64::MAX);
+        assert_eq!(
+            initial_ptp_counter_ns_signed(0, i32::MAX),
+            u64::from(i32::MAX.unsigned_abs()) * 1_000_000
+        );
+    }
+
+    #[test]
+    fn test_negative_lead_shifts_rtp_ts_and_bede_together() {
+        let now: u64 = 7_000_000_000;
+        let base = initial_ptp_counter_ns_signed(now, 0);
+        let led = initial_ptp_counter_ns_signed(now, -250);
+
+        // RTP timestamp is in microseconds: a -250 ms lead is 250_000 ticks earlier.
+        assert_eq!(compute_rtp_ts(base) - compute_rtp_ts(led), 250_000);
+        assert_eq!(
+            compute_bede_ptp_bytes(led, 0),
+            ns_to_ptp_bytes(6_750_000_000)
+        );
+
+        // The lead is preserved as the counter advances 10 ms per packet.
+        let step = PTP_NS_PER_FRAME;
+        assert_eq!(
+            compute_rtp_ts(base + 3 * step) - compute_rtp_ts(led + 3 * step),
+            250_000
+        );
+    }
+
     // ── Sender stats (real packet / error counts) ────────────────────────────
 
     #[cfg(feature = "tokio")]
@@ -912,6 +1200,49 @@ mod tests {
                     .unwrap();
             assert_eq!(n, RTP_HEADER_SIZE + 8);
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_signed_stats_sender_stamps_negative_lead() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = receiver.local_addr().unwrap();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stats = RtpSenderStats::default();
+        let clock = test_clock();
+        let lead_ns: u64 = 250_000_000;
+
+        let t0 = clock.get_ptp_ns();
+        let result = run_rtp_sender_with_stats_signed(
+            &socket,
+            target,
+            clock.clone(),
+            0,
+            -250,
+            SSRC,
+            frames_then_end(1),
+            &stats,
+        )
+        .await;
+        let t1 = clock.get_ptp_ns();
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(stats.sent.load(Ordering::Relaxed), 1);
+
+        let mut buf = [0u8; 256];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv(&mut buf))
+            .await
+            .expect("datagram should arrive")
+            .unwrap();
+        assert!(n >= 27, "datagram too short: {n}");
+        assert_eq!(&buf[17..19], &[0x03, 0xF9], "BEDE ID=1 prefix");
+        let stamp = u64::from_be_bytes(buf[19..27].try_into().unwrap());
+        assert!(
+            t0 - lead_ns <= stamp && stamp <= t1 - lead_ns,
+            "stamp {stamp} not within [{}, {}]",
+            t0 - lead_ns,
+            t1 - lead_ns
+        );
     }
 
     #[cfg(all(feature = "tokio", target_os = "linux"))]

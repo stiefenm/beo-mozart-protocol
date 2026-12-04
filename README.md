@@ -179,7 +179,7 @@ In the capture the leader opens a TCP connection to the listener's port 1234 73 
 ### Prerequisites and Caveats
 
 - **LC3plus HR codec required.** The capture's payloads decode as LC3plus HR. The library builds [google/liblc3](https://github.com/google/liblc3) with `LC3_PLUS=1`; the Debian package `liblc3-1` (1.1.3) also exports the `lc3_hr_*` functions and decoded the whole capture in HR mode. See [docs/codecs.md](docs/codecs.md#availability).
-- **`renderDelayMs`.** A live scan on 2026-11-30 read `renderDelayMs=12` from a Beosound Level's `_beocore._tcp` TXT record. What a speaker does with a render delay offset on the BEDE timestamp was not tested; the library's design adds the speaker's value to the BEDE timestamp and assumes the speaker does not add it again (code-derived, and the XMPP session code currently sets the value to 0). See [docs/rtp-bede.md](docs/rtp-bede.md#render-delay-compensation).
+- **`renderDelayMs`.** The `_beocore._tcp` TXT record advertises `renderDelayMs=12` on a Beosound Level (live scan 2026-11-30) and `renderDelayMs=17` on a Beosound Emerge (live `avahi-browse` 2026-12-04). The native leader in the reference capture does not add a render delay to the BEDE stamp: it stamps about 4 ms behind its own SPTP clock (reproduce with `python3 -I tools/bede_lead.py captures/session-lifecycle.pcap`). The library stamps the send time too (render delay always 0; its render-delay fields and parameters are deprecated). To shift playout use the lead (`beo-stream --lead-ms`, or `SessionConfig::lead_ms` in the library, which is newer than the `v0.1.0` tag). What a speaker uses `renderDelayMs` for is open. See [docs/rtp-bede.md](docs/rtp-bede.md#render-delay-compensation).
 
 ## Key Findings
 
