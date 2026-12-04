@@ -40,6 +40,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features "$FEATURES" -- -D warnings
 
+      - name: Check feature combinations
+        run: |
+          cargo check -p beo-mozart --no-default-features
+          cargo check -p beo-mozart --no-default-features --features tokio
+          cargo check -p beo-mozart --no-default-features --features codec-lc3plus
+          cargo check -p beo-tools
+
       - name: Rustdoc (beo-mozart, warnings denied)
         env:
           RUSTDOCFLAGS: -D warnings

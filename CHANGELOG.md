@@ -2,6 +2,29 @@
 
 All notable changes to this project are recorded in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crates follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html); before 1.0.0 a minor version may contain breaking changes. The version number and the release tag cover the `beo-mozart` and `beo-tools` crates; `liblc3-sys` keeps its own version.
 
+## [0.2.1] - 2026-12-04
+
+### Added
+
+- `mdns::MdnsBackend` (`Auto`, `Avahi`, `MdnsSd`; `#[non_exhaustive]`, default `Auto`), `mdns::advertise_services_with` and `MdnsAdvertisement::backend`: advertising through avahi-daemon (`avahi-publish-service` child processes) or through the in-process mdns-sd responder. `Auto` uses avahi when `avahi-publish-service` is on `PATH` and avahi-daemon's socket accepts a connection, and falls back to mdns-sd otherwise or when the publishers exit right after their start.
+- `SessionConfig::mdns_backend` (default `MdnsBackend::Auto`), used by `Session::run_with_source`.
+- `mdns::sweep_stale_publishers`: terminates the `avahi-publish-service` processes that an ended program left behind and leaves the publishers of a running program alone.
+- On Linux the avahi publishers get SIGTERM from the kernel when the advertising program ends (`PR_SET_PDEATHSIG`), so a killed program leaves no publisher behind. A local test on 2026-12-04 checked this after `kill -TERM` and `kill -KILL`; it was not tested against a speaker.
+- `codec` module in `beo-mozart`, behind the default `codec-lc3plus` feature: `Lc3PlusStereoEncoder` encodes 10 ms of 48 kHz 16-bit stereo PCM, interleaved (`encode_interleaved`) or as two channel slices (`encode_planar`), into the 312-byte dual-mono payload that `Session::run_with_source` and the `rtp_bede` senders send. The left channel's 156-byte frame comes first; which half a speaker plays on its left has not been tested. Zero input gives `rtp_bede::SILENCE_FRAME` in each half.
+- `codec::Lc3PlusEncoder` (mono) and the constants `SAMPLES_PER_FRAME` (480), `FRAME_BYTES` (156) and `STEREO_FRAME_BYTES` (312).
+
+### Changed
+
+- On a host where avahi-daemon is reachable, `Session::run_with_source` advertises through `avahi-publish-service` instead of mdns-sd. Set `mdns_backend` to `MdnsBackend::MdnsSd` for the previous behaviour. This path of `Session` has not been run against a speaker.
+- `beo-stream` uses the library publisher, with the same publisher arguments and the same backend log lines. Its start-up sweep no longer terminates the publishers of another running program that uses the library. On Linux a forced exit or `kill -KILL` leaves no publisher. When avahi-daemon's socket does not accept a connection, it uses mdns-sd without starting the publishers.
+- `beo_tools::Lc3PlusEncoder` is a re-export of `beo_mozart::codec::Lc3PlusEncoder`; its API is unchanged.
+- `beo-stream play` encodes stereo WAV files with `Lc3PlusStereoEncoder`; the payloads are byte-identical to before.
+- Release binaries are built with one job per target. macOS builds are best effort: a release no longer waits for or fails on macOS, and a release can lack some macOS binaries. The v0.2.0 release lacks `beo-sniff` for `x86_64-apple-darwin` and `beo-discover` for `aarch64-apple-darwin`.
+
+### Deprecated
+
+- In `beo-tools`: `advertise_mdns`, `MdnsHandle` and `sweep_stale_advertisers`. Use `beo_mozart::mdns` (`advertise_services_with`, `MdnsAdvertisement`, `sweep_stale_publishers`) instead.
+
 ## [0.2.0] - 2026-12-04
 
 ### Breaking changes
@@ -36,5 +59,6 @@ All notable changes to this project are recorded in this file. The format is bas
 
 - First public release: the `beo-mozart` library, the tools `beo-discover`, `beo-sniff`, `beo-pcap` and `beo-stream`, the protocol documentation and the sanitized reference capture. The release assets are pre-built tools for Linux and macOS, and for Windows only `beo-discover` and `beo-sniff`.
 
+[0.2.1]: https://github.com/stiefenm/beo-mozart-protocol/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/stiefenm/beo-mozart-protocol/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/stiefenm/beo-mozart-protocol/releases/tag/v0.1.0

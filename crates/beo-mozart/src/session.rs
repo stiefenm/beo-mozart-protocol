@@ -5,7 +5,10 @@
 //! against a Beosound Level between 2026-11-29 and 2026-12-01 (README, "Tested
 //! devices"):
 //!
-//! 1. `AdvertiseMdns`: advertise the mDNS services (`mdns::advertise_services`)
+//! 1. `AdvertiseMdns`: advertise the mDNS services
+//!    (`mdns::advertise_services_with` with `SessionConfig::mdns_backend`,
+//!    default `MdnsBackend::Auto`: avahi-daemon when it is reachable, mdns-sd
+//!    otherwise)
 //! 2. `InitClock`: bind the PTP sockets and establish the epoch by observing
 //!    the current grandmaster from any sender, or use the caller-supplied
 //!    epoch (`ptp_master::PtpSockets::bind` plus
@@ -57,6 +60,7 @@
 ///     preroll_secs: 3.0,
 ///     render_delay_ms: 0,
 ///     lead_ms: 0,
+///     mdns_backend: beo_mozart::mdns::MdnsBackend::Auto,
 /// };
 /// # let _ = config;
 /// ```
@@ -146,6 +150,28 @@ pub struct SessionConfig {
     /// assert!(config.lead_ms >= beo_mozart::rtp_bede::MIN_LEAD_MS);
     /// ```
     pub lead_ms: i32,
+    /// The mDNS backend `Session::run_with_source` advertises with. Default:
+    /// [`MdnsBackend::Auto`](crate::mdns::MdnsBackend::Auto).
+    ///
+    /// `Auto` uses `avahi-publish-service` when it is on `PATH` and
+    /// avahi-daemon's socket accepts a connection, and the in-process mdns-sd
+    /// responder otherwise or when the publishers exit right after their start
+    /// (see [`crate::mdns::MdnsBackend`]).
+    /// [`MdnsBackend::MdnsSd`](crate::mdns::MdnsBackend::MdnsSd) gives the
+    /// behaviour of version 0.2.0 and earlier, whose `Session` always
+    /// advertised through mdns-sd.
+    /// [`MdnsBackend::Avahi`](crate::mdns::MdnsBackend::Avahi) makes
+    /// `run_with_source` return an error instead of falling back.
+    ///
+    /// ```rust
+    /// use beo_mozart::mdns::MdnsBackend;
+    /// use beo_mozart::session::SessionConfig;
+    /// let mut config = SessionConfig::new("192.168.1.10", "BeoBridge", "6476.0000001.12345678@products.bang-olufsen.com");
+    /// assert_eq!(config.mdns_backend, MdnsBackend::Auto);
+    /// // Advertise through mdns-sd, as version 0.2.0 did.
+    /// config.mdns_backend = MdnsBackend::MdnsSd;
+    /// ```
+    pub mdns_backend: crate::mdns::MdnsBackend,
 }
 
 impl SessionConfig {
@@ -155,6 +181,8 @@ impl SessionConfig {
     /// - `preroll_secs`: 3.0 (3 seconds silence preroll)
     /// - `render_delay_ms`: 0 (deprecated)
     /// - `lead_ms`: 0 (no playout lead)
+    /// - `mdns_backend`: `MdnsBackend::Auto` (avahi-daemon when reachable,
+    ///   mdns-sd otherwise)
     ///
     /// The `speaker_jid` must be resolved by the caller beforehand via REST:
     /// `GET http://{speaker_ip}/api/v1/beolink/self` → JSON `jid` field.
@@ -187,6 +215,7 @@ impl SessionConfig {
             preroll_secs: 3.0,
             render_delay_ms: 0,
             lead_ms: 0,
+            mdns_backend: crate::mdns::MdnsBackend::Auto,
         }
     }
 
@@ -446,6 +475,8 @@ impl Session {
     /// # Step order
     ///
     /// 1. `AdvertiseMdns`: advertise `_beocore._tcp` / `_bangolufsen._tcp`
+    ///    with `config.mdns_backend` (`mdns::advertise_services_with`, run on
+    ///    tokio's blocking pool because it blocks for up to about one second)
     /// 2. `InitClock`: bind the PTP sockets, then use `config.epoch_ns` or
     ///    observe the current grandmaster (5 s, falling back to
     ///    `DEFAULT_EPOCH_NS`)
@@ -465,6 +496,18 @@ impl Session {
     /// Disconnect, after closing the XMPP session. When the source ended
     /// first, the close sends a Disconnect to the speaker; when the speaker
     /// already disconnected, none is sent.
+    ///
+    /// # Signals
+    ///
+    /// The library installs no signal handler. To end a stream on SIGINT or
+    /// SIGTERM, handle the signal in your program and make `payload_source`
+    /// return an empty `Vec`: the method then closes the XMPP session (sending
+    /// the Disconnect) and drops the mDNS advertisement last, which withdraws
+    /// it. A process that a signal ends without a handler runs no destructor
+    /// and sends no Disconnect; on Linux the avahi publishers still get
+    /// SIGTERM from the kernel and withdraw (see
+    /// [`crate::mdns::MdnsAdvertisement`]), while the mdns-sd backend sends no
+    /// goodbye.
     pub async fn run_with_source<F>(&self, payload_source: F) -> Result<(), crate::BeoMozartError>
     where
         F: FnMut() -> Vec<u8> + Send,
@@ -488,13 +531,29 @@ impl Session {
         // ── Step 0: AdvertiseMdns ─────────────────────────────────────────
         info!(step = ?SessionStep::AdvertiseMdns, "Session: advertising mDNS services");
         let our_jid = mdns::generate_jid();
-        // Held to the end of the run: dropping it sends the mDNS goodbyes. It is
-        // declared first so it is dropped last, after `xmpp_session.close()` has
-        // sent the Disconnect, and the speaker does not see this run's service
-        // vanish before the session has ended. Without the goodbye the speaker
-        // keeps this run's JID cached and keeps connecting to it.
-        let _mdns_advertisement = mdns::advertise_services(&our_jid, &self.config.speaker_name)?;
-        info!(step = ?SessionStep::AdvertiseMdns, jid = %our_jid, "Session: mDNS services advertised");
+        // Held to the end of the run: dropping it withdraws the advertisement
+        // (avahi publishers terminated, or the mdns-sd goodbyes). It is declared
+        // first so it is dropped last, after `xmpp_session.close()` has sent the
+        // Disconnect, and the speaker does not see this run's service vanish
+        // before the session has ended. Without the withdrawal the speaker keeps
+        // this run's JID cached and keeps connecting to it.
+        //
+        // The call blocks (avahi probe, publisher settle time), so it runs on
+        // the blocking pool. The avahi publishers are owned by a thread of
+        // their own, not by the pool thread.
+        let mdns_backend = self.config.mdns_backend;
+        let (advertise_jid, advertise_name) = (our_jid.clone(), self.config.speaker_name.clone());
+        let mdns_advertisement = tokio::task::spawn_blocking(move || {
+            mdns::advertise_services_with(&advertise_jid, &advertise_name, mdns_backend)
+        })
+        .await
+        .map_err(|e| BeoMozartError::Mdns(format!("mDNS advertising task failed: {e}")))??;
+        info!(
+            step = ?SessionStep::AdvertiseMdns,
+            jid = %our_jid,
+            backend = ?mdns_advertisement.backend(),
+            "Session: mDNS services advertised"
+        );
 
         // ── Step 1: InitClock ─────────────────────────────────────────────
         // Bind the PTP sockets first, whether or not an epoch is supplied:
@@ -708,6 +767,12 @@ mod tests {
             config.render_delay_ms, 0,
             "Default render_delay_ms must be 0"
         );
+    }
+
+    #[test]
+    fn test_session_config_default_mdns_backend_is_auto() {
+        let config = SessionConfig::new("192.168.1.10", "TestSpeaker", "jid@test");
+        assert_eq!(config.mdns_backend, crate::mdns::MdnsBackend::Auto);
     }
 
     #[test]

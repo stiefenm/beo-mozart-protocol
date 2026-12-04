@@ -12,51 +12,34 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.binary_name }} (${{ matrix.platform.name }})
+    # One job per target builds every tool for that target. Linux and Windows are
+    # required for a release; macOS runs in the separate build-macos job below.
+    name: Build (${{ matrix.platform.name }})
     runs-on: ${{ matrix.platform.runner }}
 
     strategy:
       fail-fast: false
       matrix:
-        binary_name:
-          - beo-discover
-          - beo-stream
-          - beo-sniff
-          - beo-pcap
         platform:
           - name: linux-x86_64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
             binary_ext: ""
+            binaries: "beo-discover beo-stream beo-sniff beo-pcap"
           - name: linux-aarch64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive_ext: tar.gz
             binary_ext: ""
-          - name: macos-x86_64
-            runner: macos-latest
-            target: x86_64-apple-darwin
-            archive_ext: tar.gz
-            binary_ext: ""
-          - name: macos-aarch64
-            runner: macos-latest
-            target: aarch64-apple-darwin
-            archive_ext: tar.gz
-            binary_ext: ""
+            binaries: "beo-discover beo-stream beo-sniff beo-pcap"
+          # Skip beo-pcap and beo-stream on Windows (libpcap and avahi are Linux/macOS only)
           - name: windows-x86_64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             archive_ext: zip
             binary_ext: ".exe"
-        # Skip beo-pcap and beo-stream on Windows (libpcap and avahi are Linux/macOS only)
-        exclude:
-          - binary_name: beo-pcap
-            platform:
-              name: windows-x86_64
-          - binary_name: beo-stream
-            platform:
-              name: windows-x86_64
+            binaries: "beo-discover beo-sniff"
 
     steps:
       - uses: actions/checkout@v7
@@ -75,51 +58,138 @@ jobs:
         if: >-
           (matrix.platform.runner == 'ubuntu-latest' ||
            matrix.platform.runner == 'ubuntu-24.04-arm') &&
-          matrix.binary_name == 'beo-pcap'
+          contains(matrix.platform.binaries, 'beo-pcap')
         run: sudo apt-get update && sudo apt-get install -y libpcap-dev
 
-      - name: Build binary
+      - name: Build and package binaries
         shell: bash
         run: |
-          FEATURES=""
-          if [[ "${{ matrix.binary_name }}" == "beo-stream" ]]; then
-            FEATURES="beo-tools/codec-lc3plus"
-          fi
-          if [[ "${{ matrix.binary_name }}" == "beo-pcap" ]]; then
-            FEATURES="beo-tools/pcap-analysis"
-          fi
-          cargo build --release \
-            --target "${{ matrix.platform.target }}" \
-            --bin "${{ matrix.binary_name }}" \
-            ${FEATURES:+--features "$FEATURES"}
-
-      - name: Package archive
-        shell: bash
-        run: |
-          BIN="${{ matrix.binary_name }}${{ matrix.platform.binary_ext }}"
+          set -euo pipefail
+          TARGET="${{ matrix.platform.target }}"
           VERSION="${{ github.ref_name }}"
           # Branch refs (rehearsal dispatches) contain "/"; keep archive names flat.
           VERSION="${VERSION//\//-}"
-          ARCHIVE="${{ matrix.binary_name }}-${VERSION}-${{ matrix.platform.target }}.${{ matrix.platform.archive_ext }}"
-          SRC="target/${{ matrix.platform.target }}/release/$BIN"
+          mkdir -p dist
+          for NAME in ${{ matrix.platform.binaries }}; do
+            # One cargo build per tool, with that tool's features only, as before.
+            FEATURES=""
+            if [[ "$NAME" == "beo-stream" ]]; then
+              FEATURES="beo-tools/codec-lc3plus"
+            fi
+            if [[ "$NAME" == "beo-pcap" ]]; then
+              FEATURES="beo-tools/pcap-analysis"
+            fi
+            cargo build --release \
+              --target "$TARGET" \
+              --bin "$NAME" \
+              ${FEATURES:+--features "$FEATURES"}
 
-          if [[ "${{ matrix.platform.archive_ext }}" == "zip" ]]; then
-            7z a "$ARCHIVE" "$SRC"
-          else
-            tar czf "$ARCHIVE" -C "target/${{ matrix.platform.target }}/release" "${{ matrix.binary_name }}"
-          fi
-          echo "ARCHIVE=$ARCHIVE" >> $GITHUB_ENV
+            BIN="$NAME${{ matrix.platform.binary_ext }}"
+            ARCHIVE="dist/$NAME-$VERSION-$TARGET.${{ matrix.platform.archive_ext }}"
+            if [[ "${{ matrix.platform.archive_ext }}" == "zip" ]]; then
+              7z a "$ARCHIVE" "target/$TARGET/release/$BIN"
+            else
+              tar czf "$ARCHIVE" -C "target/$TARGET/release" "$NAME"
+            fi
+          done
+          ls -l dist
 
       - uses: actions/upload-artifact@v7
         with:
-          name: "${{ matrix.binary_name }}-${{ matrix.platform.name }}"
-          path: "${{ env.ARCHIVE }}"
+          name: "binaries-${{ matrix.platform.name }}"
+          path: dist/*
+          if-no-files-found: error
+
+  build-macos:
+    # Best effort: on the v0.2.0 tag run, hosted macOS runners did not pick up 6 of 8
+    # macOS jobs within ~20 minutes. A release does not wait for or fail on macOS;
+    # whichever macOS archives finish are attached.
+    name: Build (${{ matrix.platform.name }}, best effort)
+    runs-on: ${{ matrix.platform.runner }}
+    continue-on-error: true
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: macos-x86_64
+            runner: macos-latest
+            target: x86_64-apple-darwin
+            archive_ext: tar.gz
+            binary_ext: ""
+            binaries: "beo-discover beo-stream beo-sniff beo-pcap"
+          - name: macos-aarch64
+            runner: macos-latest
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            binary_ext: ""
+            binaries: "beo-discover beo-stream beo-sniff beo-pcap"
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform.target }}
+
+      - name: Install libpcap (Linux)
+        if: >-
+          (matrix.platform.runner == 'ubuntu-latest' ||
+           matrix.platform.runner == 'ubuntu-24.04-arm') &&
+          contains(matrix.platform.binaries, 'beo-pcap')
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+
+      - name: Build and package binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.platform.target }}"
+          VERSION="${{ github.ref_name }}"
+          # Branch refs (rehearsal dispatches) contain "/"; keep archive names flat.
+          VERSION="${VERSION//\//-}"
+          mkdir -p dist
+          for NAME in ${{ matrix.platform.binaries }}; do
+            # One cargo build per tool, with that tool's features only, as before.
+            FEATURES=""
+            if [[ "$NAME" == "beo-stream" ]]; then
+              FEATURES="beo-tools/codec-lc3plus"
+            fi
+            if [[ "$NAME" == "beo-pcap" ]]; then
+              FEATURES="beo-tools/pcap-analysis"
+            fi
+            cargo build --release \
+              --target "$TARGET" \
+              --bin "$NAME" \
+              ${FEATURES:+--features "$FEATURES"}
+
+            BIN="$NAME${{ matrix.platform.binary_ext }}"
+            ARCHIVE="dist/$NAME-$VERSION-$TARGET.${{ matrix.platform.archive_ext }}"
+            if [[ "${{ matrix.platform.archive_ext }}" == "zip" ]]; then
+              7z a "$ARCHIVE" "target/$TARGET/release/$BIN"
+            else
+              tar czf "$ARCHIVE" -C "target/$TARGET/release" "$NAME"
+            fi
+          done
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: "binaries-${{ matrix.platform.name }}"
+          path: dist/*
+          if-no-files-found: error
 
   release:
     name: Create GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Requires the Linux and Windows builds; ignores the outcome of build-macos.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, build-macos]
     permissions:
       contents: write
 
