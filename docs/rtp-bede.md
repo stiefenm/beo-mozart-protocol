@@ -281,10 +281,14 @@ stereo audio, laid out as two 156-byte frames (code-derived layout, see
 
 The stereo encoding uses "dual mono": the library encodes each channel
 independently as a 156-byte LC3plus HR frame and concatenates the two frames.
-For mono content the library duplicates the same frame. In the capture the two
-156-byte halves are identical in 1,628 packets (the pause packets and three
-neighbours) and differ in the other 5,414. Which half is the left channel is
-not established (see Open Questions).
+In `beo-mozart` this is `codec::Lc3PlusStereoEncoder`, which puts the left
+input channel's frame first (code-derived, see
+[codecs.md](codecs.md#stereo-encoding-dual-mono)); which half a speaker plays
+on its left has not been tested. For mono content the library duplicates the
+same frame. In the capture the two 156-byte halves are identical in 1,628
+packets (the pause packets and three neighbours) and differ in the other 5,414.
+Which half carries the left channel in the capture is not established (see
+Open Questions).
 
 See [codecs.md](codecs.md) for codec details.
 

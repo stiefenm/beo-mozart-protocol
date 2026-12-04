@@ -155,7 +155,9 @@ use `--ip` to pick one. If nothing matches, the error lists the names it found.
 session: XMPP negotiation, PTP/SPTP clock sync, and RTP/LC3plus transport. It
 needs the `codec-lc3plus` build (see Prerequisites). On Linux it prefers
 `avahi-publish-service` for the mDNS advertisement and falls back to the in-process
-mdns-sd library when it is missing; the avahi path is the one tested with a speaker.
+mdns-sd library when the program is missing, when avahi-daemon's socket
+(`/run/avahi-daemon/socket`) does not accept a connection, or when the publishers
+exit within 300 ms of their start; the avahi path is the one tested with a speaker.
 The fallback advertised nothing before 2026-12-01 (its services had no addresses);
 it is fixed.
 Hardware record (live test, Beosound Level, 2026-12-01): `beo-stream pipe` with
@@ -282,10 +284,14 @@ Streaming: 00:00:10  1000 pkts  0 errors  ^C to stop
   processes were checked mid-stream against an Emerge on 2026-11-30. SIGHUP's
   129 follows from the code and was not run on hardware.
 - **Second signal:** forces an immediate exit (`Forced exit`, same exit code).
-  The code path is not exercised in a hardware run. Anything left behind by a
-  forced exit or by `kill -KILL` runs no cleanup. On the avahi path the leftover
-  `avahi-publish-service` processes are removed by the sweep at the start of the
-  next `beo-stream` run; the sweep covers avahi publishers only. On the mdns-sd
+  The code path is not exercised in a hardware run. A forced exit or `kill -KILL`
+  runs no cleanup. On the avahi path on Linux no `avahi-publish-service` process
+  is left: the kernel sends the publishers SIGTERM when the program ends
+  (`PR_SET_PDEATHSIG`). Checked locally on 2026-12-04 without a speaker, with a
+  small program calling the same library function as `beo-stream`: after
+  `kill -TERM` (143) and `kill -KILL` (137) no publisher was left and
+  `avahi-browse` no longer listed the instance. The sweep at the start of the
+  next `beo-stream` run removes publishers of versions before 0.2.1. On the mdns-sd
   fallback path no goodbye is sent and the `_beocore._tcp` instance can stay in
   the speakers' cache for up to its 4500 s TTL (75 minutes). Entries of earlier
   runs were still cached in each of the three Level runs that failed this way on

@@ -65,6 +65,7 @@ use clap::{Parser, Subcommand};
 use tokio::sync::watch;
 use tracing::{debug, warn};
 
+use beo_mozart::codec::Lc3PlusStereoEncoder;
 use beo_mozart::rtp_bede;
 use beo_tools::{
     finish_progress_line, progress_line, progress_status_line, resolve_speaker_ip,
@@ -191,9 +192,10 @@ fn say(line: &str) {
 /// and flips the cancel channel so the run unwinds through its normal cleanup (XMPP
 /// Disconnect, mDNS withdrawal, child reaping). A second signal forces an immediate exit
 /// with `128 + signo`, and `kill -KILL` ends the process the same way: no destructor runs.
-/// What that leaves behind is removed by the next run's start-up sweep (04-10) only on the
-/// avahi path, where the leftovers are `avahi-publish-service` processes. The sweep covers
-/// avahi publishers only. On the mdns-sd fallback path no goodbye is sent, so the
+/// On the avahi path on Linux nothing is left behind: the beo-mozart library starts the
+/// `avahi-publish-service` children with a parent-death signal, so the kernel sends them
+/// SIGTERM when the process ends. The next run's start-up sweep still removes publishers
+/// left by versions before 0.2.1. On the mdns-sd fallback path no goodbye is sent, so the
 /// `_beocore._tcp` instance can stay cached in the speakers for up to its 4500 s TTL (75
 /// minutes). Entries of earlier runs were still cached in each of the three Level runs that
 /// failed this way on 2026-12-01 (a correlation), so a stale entry can stop later sessions
@@ -351,8 +353,10 @@ where
     eprintln!("Step 2/8: Advertising mDNS services...");
     let our_jid = mdns::generate_jid();
     let our_name = "beo-stream";
-    // Dropped when this function returns, on every path: SIGTERM, grace, kill and reap.
-    let _mdns_handle = beo_tools::advertise_mdns(&our_jid, our_name)?;
+    // Dropped when this function returns, on every path; the library then withdraws the
+    // advertisement (avahi: SIGTERM, grace, kill and reap; mdns-sd: goodbyes).
+    let _mdns_handle = mdns::advertise_services_with(&our_jid, our_name, mdns::MdnsBackend::Auto)
+        .map_err(|e| anyhow::anyhow!("mDNS advertising failed: {}", e))?;
     or_interrupted!(cancel, tokio::time::sleep(Duration::from_secs(1)));
     eprintln!("Step 2/8: mDNS services advertised (JID = {})", our_jid);
 
@@ -656,20 +660,13 @@ fn make_tone_source(freq: f64) -> impl FnMut() -> Vec<u8> + Send + 'static {
     }
 }
 
-/// Split interleaved WAV samples into per-channel vectors.
+/// Refuse stereo WAV data that does not hold a whole number of stereo frames.
 ///
-/// One channel returns `(all samples, empty)`. Two channels require an even sample
-/// count: an odd count means the file is truncated or corrupt, and would otherwise make
-/// the right channel one sample shorter than the left and panic on a slice range inside
-/// the RTP loop.
-fn deinterleave_stereo(
-    interleaved: Vec<i16>,
-    channels: usize,
-) -> anyhow::Result<(Vec<i16>, Vec<i16>)> {
-    if channels != 2 {
-        return Ok((interleaved, vec![]));
-    }
-    if !interleaved.len().is_multiple_of(2) {
+/// Mono data always passes. Two channels require an even sample count: an odd count
+/// means the file is truncated or corrupt, and would otherwise leave the last frame
+/// without its right-channel sample.
+fn check_whole_stereo_frames(interleaved: &[i16], channels: usize) -> anyhow::Result<()> {
+    if channels == 2 && !interleaved.len().is_multiple_of(2) {
         anyhow::bail!(
             "WAV data holds {} samples, not a whole number of stereo frames \
              (truncated or corrupt file). Re-encode: \
@@ -677,16 +674,21 @@ fn deinterleave_stereo(
             interleaved.len()
         );
     }
-    let l: Vec<i16> = interleaved.iter().step_by(2).copied().collect();
-    let r: Vec<i16> = interleaved.iter().skip(1).step_by(2).copied().collect();
-    Ok((l, r))
+    Ok(())
+}
+
+/// The encoder `make_play_source` uses: mono, or dual-mono stereo.
+enum PlayEncoder {
+    Mono(Lc3PlusEncoder),
+    Stereo(Lc3PlusStereoEncoder),
 }
 
 /// Build a WAV file payload source from `path`.
 ///
 /// Accepts 48 kHz / 16-bit WAV files in mono or stereo. Stereo files are
-/// encoded as dual-mono (each channel independently through LC3plus HR).
-/// Returns 156B for mono, 312B for stereo (already dual-channel).
+/// encoded as dual mono with `Lc3PlusStereoEncoder` (each channel independently
+/// through LC3plus HR, the left channel's frame first). Returns 156B for mono,
+/// 312B for stereo (already dual-channel).
 ///
 /// Returns a closure that reads 480 samples per channel per call. Pads
 /// the last frame with silence if the file length is not frame-aligned.
@@ -719,40 +721,36 @@ fn make_play_source(
         .map(|s| s.map_err(|e| anyhow::anyhow!("WAV read error: {}", e)))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    // Deinterleave into per-channel sample vectors. A truncated stereo file is refused
-    // here, before the session starts, never inside the RTP loop.
-    let (left, right) = deinterleave_stereo(interleaved, channels)?;
+    // A truncated stereo file is refused here, before the session starts, never inside
+    // the RTP loop.
+    check_whole_stereo_frames(&interleaved, channels)?;
 
-    let mut encoder_l = Lc3PlusEncoder::new();
-    let mut encoder_r = Lc3PlusEncoder::new();
+    // One call encodes 480 samples per channel: 480 mono samples, or 960 interleaved
+    // stereo samples (L, R, L, R, ...).
+    let step = Lc3PlusEncoder::SAMPLES_PER_FRAME * channels;
+    let mut encoder = if channels == 2 {
+        PlayEncoder::Stereo(Lc3PlusStereoEncoder::new())
+    } else {
+        PlayEncoder::Mono(Lc3PlusEncoder::new())
+    };
     let mut offset: usize = 0;
-    let frame_size = Lc3PlusEncoder::SAMPLES_PER_FRAME;
-    let is_stereo = channels == 2;
+    let mut buf = vec![0i16; step];
 
     Ok(move || {
-        if offset >= left.len() {
+        if offset >= interleaved.len() {
             return vec![];
         }
 
-        let end = (offset + frame_size).min(left.len());
+        let end = (offset + step).min(interleaved.len());
+        buf.fill(0);
+        buf[..end - offset].copy_from_slice(&interleaved[offset..end]);
+        offset += step;
 
-        let mut l_frame: Vec<i16> = left[offset..end].to_vec();
-        l_frame.resize(frame_size, 0);
-        let l_encoded = encoder_l.encode(&l_frame);
-
-        if is_stereo {
-            let mut r_frame: Vec<i16> = right[offset..end].to_vec();
-            r_frame.resize(frame_size, 0);
-            let r_encoded = encoder_r.encode(&r_frame);
-            offset += frame_size;
-            // 312B dual-mono stereo payload
-            let mut stereo = Vec::with_capacity(312);
-            stereo.extend_from_slice(&l_encoded);
-            stereo.extend_from_slice(&r_encoded);
-            stereo
-        } else {
-            offset += frame_size;
-            l_encoded // 156B mono — instrumented_source will duplicate
+        match &mut encoder {
+            // 156B mono — instrumented_source will duplicate
+            PlayEncoder::Mono(enc) => enc.encode(&buf),
+            // 312B dual-mono stereo payload, left frame first
+            PlayEncoder::Stereo(enc) => enc.encode_interleaved(&buf).to_vec(),
         }
     })
 }
@@ -1287,20 +1285,110 @@ mod tests {
     // ── Stereo frame validation ──────────────────────────────────────
 
     #[test]
-    fn test_deinterleave_stereo_rejects_odd_sample_count() {
-        let err = super::deinterleave_stereo(vec![1, 2, 3, 4, 5], 2).unwrap_err();
+    fn test_check_whole_stereo_frames_rejects_odd_sample_count() {
+        let err = super::check_whole_stereo_frames(&[1, 2, 3, 4, 5], 2).unwrap_err();
         assert!(
             err.to_string().contains("ffmpeg"),
             "missing ffmpeg hint: {err}"
         );
     }
 
+    // ── WAV play source ──────────────────────────────────────────────
+
+    /// Characterization test: `make_play_source` output for a stereo and a mono WAV of
+    /// 10.5 codec frames equals the dual-mono reference algorithm (deinterleave, 480-sample
+    /// chunks with the last one zero-padded, one fresh mono encoder per channel, left frame
+    /// first). Prints the FNV-1a 64 digest of all frames so a change in output bytes shows.
     #[test]
-    fn test_deinterleave_stereo_splits_channels() {
-        let (l, r) = super::deinterleave_stereo(vec![1, 2, 3, 4], 2).unwrap();
-        assert_eq!((l, r), (vec![1, 3], vec![2, 4]));
-        let (l, r) = super::deinterleave_stereo(vec![1, 2, 3, 4], 1).unwrap();
-        assert_eq!((l, r), (vec![1, 2, 3, 4], vec![]));
+    fn test_play_source_matches_dual_mono_reference() {
+        const FRAMES: usize = 5_040; // 10.5 codec frames of 480 samples
+        let sine = |n: usize, freq: f64, amp: f64| -> i16 {
+            let v = (2.0 * std::f64::consts::PI * freq * n as f64 / 48_000.0).sin()
+                * amp
+                * i16::MAX as f64;
+            v.round() as i16
+        };
+        let left: Vec<i16> = (0..FRAMES).map(|n| sine(n, 440.0, 0.3)).collect();
+        let right: Vec<i16> = (0..FRAMES).map(|n| sine(n, 1000.0, 0.2)).collect();
+
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let stereo_path = dir.join(format!("beo-stream-char-stereo-{pid}.wav"));
+        let mono_path = dir.join(format!("beo-stream-char-mono-{pid}.wav"));
+        let write = |path: &std::path::Path, channels: u16, samples: &[i16]| {
+            let spec = hound::WavSpec {
+                channels,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            };
+            let mut w = hound::WavWriter::create(path, spec).unwrap();
+            for &s in samples {
+                w.write_sample(s).unwrap();
+            }
+            w.finalize().unwrap();
+        };
+        let interleaved: Vec<i16> = left
+            .iter()
+            .zip(&right)
+            .flat_map(|(&l, &r)| [l, r])
+            .collect();
+        write(&stereo_path, 2, &interleaved);
+        write(&mono_path, 1, &left);
+
+        let collect = |path: &std::path::Path| -> Vec<Vec<u8>> {
+            let mut source = super::make_play_source(path).unwrap();
+            let mut frames = Vec::new();
+            for _ in 0..100 {
+                let frame = source();
+                if frame.is_empty() {
+                    return frames;
+                }
+                frames.push(frame);
+            }
+            panic!("play source did not end within 100 calls");
+        };
+        let stereo_frames = collect(&stereo_path);
+        let mono_frames = collect(&mono_path);
+        let _ = std::fs::remove_file(&stereo_path);
+        let _ = std::fs::remove_file(&mono_path);
+
+        // Reference: the dual-mono algorithm, computed inline.
+        let reference = |channel: &[i16]| -> Vec<Vec<u8>> {
+            let mut encoder = super::Lc3PlusEncoder::new();
+            channel
+                .chunks(480)
+                .map(|chunk| {
+                    let mut buf = chunk.to_vec();
+                    buf.resize(480, 0);
+                    encoder.encode(&buf)
+                })
+                .collect()
+        };
+        let expected_stereo: Vec<Vec<u8>> = reference(&left)
+            .into_iter()
+            .zip(reference(&right))
+            .map(|(l, r)| [l, r].concat())
+            .collect();
+        let expected_mono = reference(&left);
+
+        assert_eq!(stereo_frames.len(), 11);
+        assert_eq!(mono_frames.len(), 11);
+        assert!(stereo_frames.iter().all(|f| f.len() == 312));
+        assert!(mono_frames.iter().all(|f| f.len() == 156));
+        assert_eq!(stereo_frames, expected_stereo);
+        assert_eq!(mono_frames, expected_mono);
+        assert!(
+            stereo_frames.iter().any(|f| f[..156] != f[156..]),
+            "left and right halves never differ"
+        );
+
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in stereo_frames.iter().chain(&mono_frames).flatten() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        println!("frames_fnv64={hash:016x}");
     }
 
     // ── Non-blocking pipe source ─────────────────────────────────────

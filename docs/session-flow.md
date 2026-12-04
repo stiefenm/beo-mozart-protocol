@@ -160,7 +160,10 @@ for is open (see [rtp-bede.md](rtp-bede.md#render-delay-compensation)).
 ### 2.2 `_bangolufsen._tcp` (port 80)
 
 This secondary service provides REST API discoverability and device metadata. The
-library publishes it with the instance name `{friendly_name}-{run_id}`. The
+library's avahi backend publishes it with the instance name
+`{friendly_name}-{run_id}` (shown below); its mdns-sd backend uses
+`{slug}-mdns` (the name lower-cased, spaces replaced by hyphens) and adds a `jid`
+TXT key (code-derived). The
 speakers in the reference capture publish the same service type on port 80 under
 instance names of the form `Beosound-<product name>-<serial>`
 (`Beosound-Level-12345678` and `Beosound-Emerge-87654321` after redaction).
@@ -216,8 +219,9 @@ all its XMPP stanzas (code-derived).
 
 ### 2.4 Avahi example
 
-The `beo-stream` tool publishes the two services with `avahi-publish-service`
-(code-derived); this is the equivalent command line:
+The library's avahi backend publishes the two services with
+`avahi-publish-service`. `beo-stream` uses it, and `Session` does too when
+avahi-daemon is reachable (code-derived); this is the equivalent command line:
 
 ```bash
 avahi-publish-service \
@@ -299,14 +303,17 @@ The `friendlyName` in the example is an illustrative value.
 
 ### 2.7 mDNS Implementation Note
 
-`beo-stream` prefers `avahi-publish-service` on Linux and falls back to the mdns-sd
-library. A library-registered service works only if it carries addresses: an
+`beo-stream` and `Session` select the backend with `MdnsBackend::Auto`: they
+prefer `avahi-publish-service` when it is on `PATH` and avahi-daemon's socket
+accepts a connection, and use the mdns-sd library otherwise or when the
+publishers exit right after their start (code-derived). An mdns-sd-registered
+service works only if it carries addresses: an
 mdns-sd service registered with an empty address set is never announced, which
-kept the library advertisement invisible until the fix of 2026-12-01 (see
+kept the library's mdns-sd advertisement invisible until the fix of 2026-12-01 (see
 [mdns-services.md](mdns-services.md), sections "Alternative: mdns-sd" and
-"Platform Limitation"). After the fix a session completed with the library
+"Platform Limitation"). After the fix a session completed with the mdns-sd
 fallback on 2026-12-01 (live test, avahi hidden). Whether speakers treat avahi-
-and library-announced services differently in any other way has not been
+and mdns-sd-announced services differently in any other way has not been
 measured.
 
 ---

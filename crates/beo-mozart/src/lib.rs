@@ -14,6 +14,7 @@
 //! - [`ptp_master`] — PTP master clock, grandmaster epoch observation, announce/sync/delay-resp builders
 //! - [`xmpp`] — XMPP/Beocore stanza builders and async session runner
 //! - [`rtp_bede`] — RTP/BEDE audio packet assembly and async sender
+//! - `codec` — LC3plus HR encoders, mono and dual-mono stereo (feature `codec-lc3plus`)
 //! - [`mdns`] — mDNS service advertisement and discovery
 //! - [`heartbeat`] — One-byte TCP heartbeat stream on port 1234 (purpose undetermined)
 //! - [`session`] — Session orchestrator coordinating all protocol modules
@@ -22,7 +23,7 @@
 //!
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
-//! | `codec-lc3plus` | yes | Links the `liblc3-sys` FFI crate (a C build of google/liblc3 with LC3plus). No code in this crate calls it. The LC3plus encoder used by `beo-stream` is `Lc3PlusEncoder` in the `beo-tools` crate; if you bring your own encoder, set `default-features = false`. |
+//! | `codec-lc3plus` | yes | Builds the `liblc3-sys` FFI crate (a C build of google/liblc3 with LC3plus; needs a C compiler) and enables the `codec` module: `Lc3PlusEncoder` (mono) and `Lc3PlusStereoEncoder` (312-byte stereo payload). If you bring your own encoder, set `default-features = false`. |
 //! | `tokio` | no | Enables async `run_*` networking functions (requires tokio runtime) |
 //! | `pcap-tests` | no | Enables pcap + etherparse for pcap replay integration tests |
 //!
@@ -34,7 +35,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.0", default-features = false, features = ["tokio"] }
+//! beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.1", default-features = false, features = ["tokio"] }
 //! ```
 //!
 //! `session::SessionConfig` is `#[non_exhaustive]`, so build it with
@@ -42,9 +43,10 @@
 //!
 //! `session::Session::run_with_source` takes a closure that returns one 312-byte
 //! dual-mono LC3plus frame (two 156-byte halves, 10 ms of audio) per call; an
-//! empty `Vec` ends the stream. This crate has no encoder (see the
-//! `codec-lc3plus` row above): produce the frames with your own LC3plus encoder
-//! or with `Lc3PlusEncoder` from `beo-tools`.
+//! empty `Vec` ends the stream. With the `codec-lc3plus` feature,
+//! `codec::Lc3PlusStereoEncoder` produces that frame from 960 interleaved 16-bit
+//! samples; add `"codec-lc3plus"` to `features` to use it, or produce the frames
+//! with your own LC3plus encoder.
 //!
 //! Two examples live in `crates/beo-mozart/examples/`:
 //!
@@ -74,6 +76,8 @@
 use thiserror::Error;
 
 pub mod clock;
+#[cfg(feature = "codec-lc3plus")]
+pub mod codec;
 pub mod heartbeat;
 pub mod mdns;
 pub mod ptp_master;

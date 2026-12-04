@@ -113,8 +113,9 @@ setting does.
 ### Stereo Encoding: Dual Mono
 
 The library encodes each channel independently as a 156-byte LC3plus HR frame
-and the stereo payload is the two frames concatenated (code-derived,
-`beo-stream` stereo path). In the capture the two halves decode separately and
+and the stereo payload is the two frames concatenated (code-derived:
+`codec::Lc3PlusStereoEncoder` in `beo-mozart`, which `beo-stream` uses for
+stereo files). In the capture the two halves decode separately and
 differ in 5,414 of 7,042 packets, which fits two independent channels:
 
 ```
@@ -125,7 +126,9 @@ differ in 5,414 of 7,042 packets, which fits two independent channels:
 |<------------ 312 bytes ------------->|
 ```
 
-Which half is the left channel is not established (see Open Questions).
+Which half carries the left channel in the capture is not established (see
+Open Questions). The library's encoder puts the left input channel's frame
+first; which half a speaker plays on its left has not been tested.
 
 For mono content (for example a tone generator) the library duplicates the same
 mono frame for both halves (code-derived, `beo_stream.rs`):
