@@ -102,13 +102,13 @@ mDNS (224.0.0.251) and PTP (224.0.0.107) use link-local multicast groups. They a
 - **Same network segment.** The sender and the speaker must be on the same subnet and VLAN. Guest networks and client or AP isolation usually block traffic between WLAN clients, multicast included.
 - **Multicast delivery on the WLAN.** An access point buffers group-addressed frames for clients in power-save mode and sends them after a DTIM beacon; some access points convert multicast to unicast per client instead. Both paths are separate from ordinary unicast delivery. If a speaker answers unicast (ping, the REST API) but not the probe, suspect the multicast path to that client rather than the speaker.
 - **IGMP snooping.** Switches and access points with IGMP snooping forward a multicast group only to ports whose clients joined it. Link-local groups such as 224.0.0.251 and 224.0.0.107 are meant to be flooded (RFC 4541), but implementations differ.
-- **Re-association as a test.** Evidence level: **observed** (2026-12-01 and 2026-12-02, one home network): a WLAN setting change or a router restart that made every client re-associate restored multicast to the affected speaker for a while, and the failure later returned. Such a change is a way to confirm that the fault sits in the network's multicast delivery, not a fix.
-- **Wired Ethernet to the speaker.** The maintainer's notes of 2026-12-01 list a 10/100 Ethernet port on both tested models (not checked against B&O's specification). A cable avoids WLAN multicast handling altogether. Evidence level: **untested hypothesis**.
+- **Reconnecting as a test.** Restarting the WLAN, or making the speaker reconnect, helps to tell a network fault from a speaker fault: if the probe finds the speaker again afterwards and later loses it, the network's multicast delivery is the more likely suspect. This is a diagnostic step, not a fix.
+- **Wired Ethernet.** If the speaker has an Ethernet port, a cable takes WLAN multicast handling out of the path entirely.
 
 ## Open Questions
 
-**Q: What caused the observed multicast failures?**
-On 2026-12-01 and 2026-12-02 a speaker on WLAN stopped answering multicast queries while it still answered unicast, on the maintainer's home network. Re-association of the clients restored multicast for a while each time. The cause was not determined, and whether the speaker plays any part in it is open.
+**Q: Which network conditions stop multicast from reaching a speaker?**
+Failures in which a speaker on WLAN answered unicast but not multicast queries have been seen, but no single network setting has been isolated as the cause. Reports with the network equipment involved are welcome through the issue forms.
 
 **Q: Does the Level stay reachable over a long standby?**
 On 2026-12-02 the Level was reported to drop off the WLAN in network standby (ping and REST failed). A 7-minute check later that day did not reproduce this. Longer periods are untested.
