@@ -1,0 +1,65 @@
+name: Docs
+
+# The book is built in public repositories (or on a manual dispatch) and is
+# deployed to GitHub Pages only from the public repository. The base path comes
+# from site-url in book/book.toml.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report repository visibility
+        run: echo "visibility=${{ github.event.repository.visibility }}"
+
+      - uses: actions/checkout@v7
+
+      - name: Install mdBook + mdbook-mermaid
+        run: |
+          set -euo pipefail
+          MDBOOK=mdbook-v0.5.3-x86_64-unknown-linux-gnu.tar.gz
+          MERMAID=mdbook-mermaid-v0.17.0-x86_64-unknown-linux-gnu.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -fsSL -O "https://github.com/rust-lang/mdBook/releases/download/v0.5.3/$MDBOOK"
+          curl -fsSL -O "https://github.com/badboy/mdbook-mermaid/releases/download/v0.17.0/$MERMAID"
+          echo "e2fd508a4fac06cbaa9f88b97d27bdc3b55a08946304ca845879fe26a3699e11  $MDBOOK" | sha256sum -c -
+          echo "8aced70d781830fb0e81988f081c4abdd49e056a001ae2f1e4d484e1f6385c57  $MERMAID" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar xzf "$MDBOOK" -C "$HOME/.local/bin"
+          tar xzf "$MERMAID" -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build the book
+        run: mdbook build book
+
+      - name: Upload the site artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: book/book
+
+  deploy:
+    needs: build
+    if: github.repository == 'stiefenm/beo-mozart-protocol' && github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

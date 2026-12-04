@@ -1,0 +1,134 @@
+name: Check
+
+# Public repositories run every job on push and pull request. Private
+# repositories run them only when a person dispatches the workflow by hand.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FEATURES: beo-tools/codec-lc3plus,beo-tools/pcap-analysis,beo-mozart/pcap-tests
+
+jobs:
+  lint:
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      # Floating stable: a newly added stable lint can turn this job red.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libpcap
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --features "$FEATURES" -- -D warnings
+
+  test:
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libpcap
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+
+      # Includes the capture tests that replay captures/session-lifecycle.pcap.
+      - name: Run tests
+        run: cargo test --workspace --features "$FEATURES"
+
+  msrv:
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@1.88
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libpcap
+        run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+
+      - name: Build on the minimum supported Rust version
+        run: cargo build --workspace --features "$FEATURES"
+
+      - name: Test on the minimum supported Rust version
+        run: cargo test --workspace --features "$FEATURES"
+
+  docs:
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install mdBook + mdbook-mermaid
+        run: |
+          set -euo pipefail
+          MDBOOK=mdbook-v0.5.3-x86_64-unknown-linux-gnu.tar.gz
+          MERMAID=mdbook-mermaid-v0.17.0-x86_64-unknown-linux-gnu.tar.gz
+          cd "$RUNNER_TEMP"
+          curl -fsSL -O "https://github.com/rust-lang/mdBook/releases/download/v0.5.3/$MDBOOK"
+          curl -fsSL -O "https://github.com/badboy/mdbook-mermaid/releases/download/v0.17.0/$MERMAID"
+          echo "e2fd508a4fac06cbaa9f88b97d27bdc3b55a08946304ca845879fe26a3699e11  $MDBOOK" | sha256sum -c -
+          echo "8aced70d781830fb0e81988f081c4abdd49e056a001ae2f1e4d484e1f6385c57  $MERMAID" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar xzf "$MDBOOK" -C "$HOME/.local/bin"
+          tar xzf "$MERMAID" -C "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build the book
+        run: mdbook build book
+
+  privacy:
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify the privacy patterns
+        run: bash scripts/check-privacy.sh --self-test
+
+      - name: Scan published text for private identifiers
+        run: bash scripts/check-privacy.sh
+
+  links:
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Offline: relative links and fragments only; no external requests.
+      - name: Check links
+        uses: lycheeverse/lychee-action@v2.9.0
+        with:
+          fail: true
+          args: >-
+            --config lychee.toml --offline --include-fragments --no-progress
+            --root-dir ${{ github.workspace }}
+            README.md TESTING.md CONTRIBUTING.md COMPATIBILITY.md
+            'docs/*.md' 'book/src/**/*.md'

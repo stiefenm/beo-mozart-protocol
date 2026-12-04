@@ -1,0 +1,6 @@
+# Link checker configuration shared by CI and the pre-publication audit.
+# No URL is excluded here; callers pass any extra excludes on the command line.
+
+include_fragments = "anchor-only"
+no_progress = true
+exclude_path = ["book/book", "target"]

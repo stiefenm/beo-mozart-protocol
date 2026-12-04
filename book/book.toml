@@ -1,0 +1,17 @@
+[book]
+title = "B&O Mozart Protocol Documentation"
+authors = ["beo-mozart-protocol contributors"]
+description = "Wire-level protocol reference for the Bang & Olufsen Mozart platform"
+language = "en"
+
+[preprocessor]
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+
+[output]
+
+[output.html]
+additional-js = ["mermaid.min.js", "mermaid-init.js"]
+git-repository-url = "https://github.com/stiefenm/beo-mozart-protocol"
+site-url = "/beo-mozart-protocol/"

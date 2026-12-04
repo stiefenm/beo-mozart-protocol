@@ -1,0 +1,69 @@
+name: Protocol Correction
+description: Report observed behavior that contradicts the protocol documentation
+title: "[Correction]: "
+labels: ["correction"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for checking the documentation against a real device.
+
+        Every claim in this repository must be traceable to a packet capture or a live test. A correction needs the same: without evidence the claim cannot be changed, though it may become an Open Question instead.
+
+        **Privacy:** this issue is public. Do not post your speaker's item number or serial number. Replace them with `0000001` and `00000001` as described in [TESTING.md](https://github.com/stiefenm/beo-mozart-protocol/blob/main/TESTING.md).
+  - type: input
+    id: document
+    attributes:
+      label: Document and section
+      description: For example "docs/sptp-clock.md, Timestamp format".
+    validations:
+      required: true
+  - type: textarea
+    id: claim
+    attributes:
+      label: Documented claim
+      description: Quote the exact text you believe is wrong.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: observation
+    attributes:
+      label: Your observation
+      description: What you saw instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: evidence-type
+    attributes:
+      label: Evidence type
+      options:
+        - pcap
+        - beo-discover output
+        - beo-stream / beo-sniff live test
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: |
+        A decode excerpt, hex dump or tool output that shows the behavior, or a link to an anonymized pcap. Anonymize captures first with `beo-pcap anonymize`, then check them with `beo-pcap audit`. Anonymization is best-effort, so review the output yourself before attaching it. Never attach the mapping file.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device, model number and firmware
+      description: For example "Beosound Level, 6476, firmware 4.x.y". Leave out the item and serial numbers.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything else that helps reproduce the observation.
+    validations:
+      required: false

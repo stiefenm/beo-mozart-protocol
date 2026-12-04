@@ -1,0 +1,9 @@
+[package]
+name = "liblc3-sys"
+version = "0.1.0"
+edition = "2021"
+description = "FFI bindings to Google's liblc3 (LC3/LC3plus codec) compiled with LC3_PLUS=1 (implemented by Plan 02)"
+links = "lc3"
+
+[build-dependencies]
+cc = "1"

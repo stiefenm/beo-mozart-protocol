@@ -1,0 +1,13 @@
+/target/
+__pycache__/
+*.pyc
+.DS_Store
+*.pcap
+# Exception: reference capture for integration tests
+!captures/session-lifecycle.pcap
+
+# Private Obsidian vault (NEVER commit — contains device-specific research + analysis)
+obsidian/
+
+# mdBook build output
+book/book/

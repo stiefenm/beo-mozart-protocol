@@ -1,0 +1,33 @@
+[package]
+name = "beo-mozart"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Rust library for the Bang & Olufsen Mozart platform's Beolink Multiroom audio streaming protocol"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["codec-lc3plus"]
+codec-lc3plus = ["dep:liblc3-sys"]
+tokio = ["dep:tokio"]
+pcap-tests = ["dep:pcap", "dep:etherparse"]
+
+[dependencies]
+bytes = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+winnow = { workspace = true }
+deku = { workspace = true }
+mdns-sd = { workspace = true }
+liblc3-sys = { path = "../liblc3-sys", optional = true }
+tokio = { workspace = true, optional = true }
+pcap = { version = "2.4", optional = true }
+etherparse = { version = "0.20", optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[[example]]
+name = "session"
+required-features = ["tokio"]

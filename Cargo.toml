@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/liblc3-sys",
+    "crates/beo-mozart",
+    "crates/beo-tools",
+]
+
+[workspace.dependencies]
+bytes = "1.12"
+thiserror = "2.0"
+tracing = "0.1"
+winnow = "1.0"
+deku = "0.20"
+tokio = { version = "1.52", features = ["net", "time", "rt-multi-thread", "macros", "io-util", "sync"] }
+mdns-sd = "0.20"
+anyhow = "1.0"
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+hound = "3.5"
+tracing-subscriber = "0.3"
+
+[profile.release]
+strip = true

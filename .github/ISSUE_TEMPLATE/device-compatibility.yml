@@ -1,0 +1,94 @@
+name: Device Compatibility Report
+description: Report test results for a B&O Mozart platform device
+title: "[Compatibility]: "
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing. [TESTING.md](https://github.com/stiefenm/beo-mozart-protocol/blob/main/TESTING.md) explains how to produce this report.
+
+        The complete output of `beo-discover scan --json` is required. Reports without it cannot be added to the compatibility matrix.
+
+        **Privacy:** this issue is public. Do not post your speaker's item number or serial number. The scan output field below tells you which values to replace.
+  - type: input
+    id: device-name
+    attributes:
+      label: Device name
+      description: For example "Beosound Level".
+    validations:
+      required: true
+  - type: input
+    id: model-number
+    attributes:
+      label: Model number
+      description: The first field of the `jid` in your scan output, for example 6476 for the Beosound Level.
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware version
+      description: The `firmware` value in your `beo-discover scan --json` output.
+    validations:
+      required: true
+  - type: input
+    id: audio-transport
+    attributes:
+      label: audioTransport version
+      description: The version attribute of an audioTransport element in the XMPP traffic of your pcap, if your capture holds one. Leave blank otherwise.
+    validations:
+      required: false
+  - type: dropdown
+    id: test-method
+    attributes:
+      label: Test method
+      options:
+        - beo-discover only
+        - beo-stream live session
+        - pcap
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Test result
+      options:
+        - Working
+        - Partial
+        - Not working
+    validations:
+      required: true
+  - type: checkboxes
+    id: tested
+    attributes:
+      label: What was tested
+      options:
+        - label: mDNS discovery
+        - label: XMPP session establishment
+        - label: RTP audio playback (LC3plus)
+        - label: SPTP clock synchronization
+  - type: textarea
+    id: scan-json
+    attributes:
+      label: "`beo-discover scan --json` output"
+      description: |
+        Paste the complete output. Before pasting, replace the item number with `0000001` and the serial number with `00000001` in `jid` and in `hostname`. If the same report covers a second speaker of the same model, use `00000002` for the second speaker's serial so the two stay distinguishable. Keep the model number and the firmware.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: pcap
+    attributes:
+      label: pcap (optional)
+      description: |
+        A link to, or the file of, a capture of the session. Anonymize it first with `beo-pcap anonymize`, then check it with `beo-pcap audit`. Anonymization is best-effort, so review the output yourself before attaching it. Never attach the mapping file. A pcap supports the report but does not replace the scan output.
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes and observations
+      description: Any behavior that differs from the documented protocol.
+    validations:
+      required: false

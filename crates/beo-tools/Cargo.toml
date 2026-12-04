@@ -1,0 +1,56 @@
+[package]
+name = "beo-tools"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "CLI tools for B&O Mozart platform: discovery, streaming, pcap analysis, live sniffing"
+
+[features]
+default = []
+pcap-analysis = ["dep:pcap", "dep:etherparse"]
+codec-lc3plus = ["dep:liblc3-sys", "beo-mozart/codec-lc3plus"]
+
+[[bin]]
+name = "beo-discover"
+path = "src/bin/beo_discover.rs"
+
+[[bin]]
+name = "beo-stream"
+path = "src/bin/beo_stream.rs"
+required-features = ["codec-lc3plus"]
+
+[[test]]
+name = "stream_signals"
+path = "tests/stream_signals.rs"
+required-features = ["codec-lc3plus"]
+
+[[bin]]
+name = "beo-sniff"
+path = "src/bin/beo_sniff.rs"
+
+[[bin]]
+name = "beo-pcap"
+path = "src/bin/beo_pcap.rs"
+required-features = ["pcap-analysis"]
+
+[dependencies]
+beo-mozart = { path = "../beo-mozart", default-features = false, features = ["tokio"] }
+liblc3-sys = { path = "../liblc3-sys", optional = true }
+anyhow = { workspace = true }
+# "signal" is enabled here only (never in [workspace.dependencies]) so the async-agnostic
+# beo-mozart library and its consumers do not get tokio's signal support.
+tokio = { workspace = true, features = ["signal"] }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# No TLS — B&O Mozart speakers use plain HTTP on port 80
+reqwest = { workspace = true, default-features = false }
+hound = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+mdns-sd = { workspace = true }
+# Raw UDP socket options for `beo-discover probe` (IP_MULTICAST_IF / TTL); already in the
+# lock file as a transitive dependency of tokio and mdns-sd.
+socket2 = "0.6"
+pcap = { version = "2.4", optional = true }
+etherparse = { version = "0.20", optional = true }

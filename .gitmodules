@@ -1,0 +1,3 @@
+[submodule "vendor/liblc3"]
+	path = vendor/liblc3
+	url = https://github.com/google/liblc3
