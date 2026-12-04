@@ -34,8 +34,11 @@
 //!
 //! ```toml
 //! [dependencies]
-//! beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.1.0", default-features = false, features = ["tokio"] }
+//! beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.0", default-features = false, features = ["tokio"] }
 //! ```
+//!
+//! `session::SessionConfig` is `#[non_exhaustive]`, so build it with
+//! `SessionConfig::new` and then set its fields.
 //!
 //! `session::Session::run_with_source` takes a closure that returns one 312-byte
 //! dual-mono LC3plus frame (two 156-byte halves, 10 ms of audio) per call; an
@@ -84,7 +87,12 @@ pub mod xmpp;
 /// All public `run_*` functions and protocol operations return
 /// `Result<_, BeoMozartError>`. Use `thiserror`'s `#[from]` derives
 /// to convert lower-level errors without losing source context.
+///
+/// The enum is `#[non_exhaustive]`: a `match` on it outside this crate needs a
+/// wildcard arm (`_ => ...`). Later versions can add variants without a breaking
+/// release.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum BeoMozartError {
     /// I/O error from the operating system (socket bind, send, recv, etc.).
     #[error("I/O error: {0}")]

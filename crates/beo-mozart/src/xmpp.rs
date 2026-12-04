@@ -539,7 +539,12 @@ impl StanzaBuffer {
 /// Information extracted from the speaker's `session-request` IQ stanza.
 ///
 /// Returned by `run_xmpp_session` (requires `tokio` feature) after a successful bidirectional handshake.
+///
+/// The struct is `#[non_exhaustive]`: the library creates it, callers read its
+/// fields, and a pattern that destructures it needs `..`. Later versions can add
+/// fields without a breaking release.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct XmppSessionInfo {
     /// IP address where the speaker wants to receive RTP packets.
     pub receiver_address: String,

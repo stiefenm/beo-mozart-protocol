@@ -400,8 +400,8 @@ time; the counter saturates at 0 (code-derived). The listener plays at stamp +
 L, so a lead of -X leaves a packet L - X instead of L to arrive. With X larger
 than L, packets arrive after their play time; the expected result is dropouts or
 silence. No negative lead has been sent to a speaker, so this is untested.
-`SessionConfig::lead_ms`, `MIN_LEAD_MS` and the `_signed` functions are newer
-than the `v0.1.0` tag. The render delay is always 0: the
+`SessionConfig::lead_ms`, `MIN_LEAD_MS` and the `_signed` functions were added
+in version 0.2.0 of the `beo-mozart` crate. The render delay is always 0: the
 XMPP session code never reads a value from the speaker, and the render-delay
 fields and parameters are deprecated with no change in behaviour. Live test: a
 capture of a `beo-stream` session (lead 0) to a Beosound Level 6476, firmware

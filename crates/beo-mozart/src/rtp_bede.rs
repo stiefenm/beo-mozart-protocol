@@ -396,7 +396,11 @@ pub fn build_rtp_packet(
 /// `sent` counts RTP packets that the socket accepted (silence preroll included);
 /// `send_errors` counts `send_to` calls that failed. Both are measured inside the
 /// sender, not at the payload source, so they reflect what actually left the host.
+///
+/// The struct is `#[non_exhaustive]`: create it with `RtpSenderStats::default()`.
+/// Later versions can add counters without a breaking release.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct RtpSenderStats {
     /// RTP packets successfully handed to the socket.
     pub sent: AtomicU64,

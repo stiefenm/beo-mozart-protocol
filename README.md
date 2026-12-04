@@ -46,15 +46,17 @@ Pre-built binaries for Linux and macOS are available on [GitHub Releases](https:
 
 ## Using the library
 
-The [`beo-mozart`](crates/beo-mozart) crate (version 0.1.0, Rust 1.88 or newer, not published on crates.io) implements the steps of [Building an Integration](#building-an-integration) below, and the `beo-stream` tool is built on it (code-derived). Depend on it as a git dependency pinned to the release tag:
+The [`beo-mozart`](crates/beo-mozart) crate (version 0.2.0, Rust 1.88 or newer, not published on crates.io) implements the steps of [Building an Integration](#building-an-integration) below, and the `beo-stream` tool is built on it (code-derived). Depend on it as a git dependency pinned to the release tag:
 
 ```toml
 [dependencies]
-beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.1.0", default-features = false, features = ["tokio"] }
+beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 `default-features = false` skips the default `codec-lc3plus` feature, which compiles the C library liblc3 although no code in the crate calls it (code-derived). The `tokio` feature enables `Session` and the async `run_*` functions.
+
+Changes between versions, including breaking ones, are listed in [CHANGELOG.md](CHANGELOG.md). Version 0.2.0 makes `SessionConfig` `#[non_exhaustive]`, so build it with `SessionConfig::new` and then set its fields; a `match` on the error enum `BeoMozartError` now needs a wildcard arm.
 
 | Module | Implements |
 |--------|------------|
@@ -179,7 +181,7 @@ In the capture the leader opens a TCP connection to the listener's port 1234 73 
 ### Prerequisites and Caveats
 
 - **LC3plus HR codec required.** The capture's payloads decode as LC3plus HR. The library builds [google/liblc3](https://github.com/google/liblc3) with `LC3_PLUS=1`; the Debian package `liblc3-1` (1.1.3) also exports the `lc3_hr_*` functions and decoded the whole capture in HR mode. See [docs/codecs.md](docs/codecs.md#availability).
-- **`renderDelayMs`.** The `_beocore._tcp` TXT record advertises `renderDelayMs=12` on a Beosound Level (live scan 2026-11-30) and `renderDelayMs=17` on a Beosound Emerge (live `avahi-browse` 2026-12-04). The native leader in the reference capture does not add a render delay to the BEDE stamp: it stamps about 4 ms behind its own SPTP clock (reproduce with `python3 -I tools/bede_lead.py captures/session-lifecycle.pcap`). The library stamps the send time too (render delay always 0; its render-delay fields and parameters are deprecated). To shift playout use the lead (`beo-stream --lead-ms`, or `SessionConfig::lead_ms` in the library, which is newer than the `v0.1.0` tag). What a speaker uses `renderDelayMs` for is open. See [docs/rtp-bede.md](docs/rtp-bede.md#render-delay-compensation).
+- **`renderDelayMs`.** The `_beocore._tcp` TXT record advertises `renderDelayMs=12` on a Beosound Level (live scan 2026-11-30) and `renderDelayMs=17` on a Beosound Emerge (live `avahi-browse` 2026-12-04). The native leader in the reference capture does not add a render delay to the BEDE stamp: it stamps about 4 ms behind its own SPTP clock (reproduce with `python3 -I tools/bede_lead.py captures/session-lifecycle.pcap`). The library stamps the send time too (render delay always 0; its render-delay fields and parameters are deprecated). To shift playout use the lead (`beo-stream --lead-ms`, or `SessionConfig::lead_ms` in the library, added in version 0.2.0). What a speaker uses `renderDelayMs` for is open. See [docs/rtp-bede.md](docs/rtp-bede.md#render-delay-compensation).
 
 ## Key Findings
 
