@@ -63,6 +63,8 @@ let session = Session::new(config);
 let result = session.run_with_source(source).await;
 ```
 
+**Playout lead.** `SessionConfig::new` sets `lead_ms` to 0, and the example does not change it. To stamp every packet N ms after its send time, set `config.lead_ms` to N (0 to 1000, `rtp_bede::MAX_LEAD_MS`) before `Session::new(config)`; when N is larger, `run_with_source` returns an error before anything is advertised or sent (code-derived). It is the same knob as `beo-stream --lead-ms` ([beo-stream](tools/beo-stream.md)). The speaker plays at stamp + L. L is the speaker's own value and was not measured, and whether the audible output moves by N has not been measured ([RTP/BEDE, Render Delay Compensation](protocols/rtp-bede.md#render-delay-compensation)). The field is newer than the `v0.1.0` tag pinned in "Add it as a dependency": with that tag it does not exist (code-derived).
+
 The full example is [examples/session.rs](https://github.com/stiefenm/beo-mozart-protocol/blob/main/crates/beo-mozart/examples/session.rs). A second example, [examples/discover.rs](https://github.com/stiefenm/beo-mozart-protocol/blob/main/crates/beo-mozart/examples/discover.rs), browses mDNS for `_beocore._tcp` for 10 seconds (`cargo run -p beo-mozart --example discover`). No hardware record exists for it.
 
 ## Encoding audio

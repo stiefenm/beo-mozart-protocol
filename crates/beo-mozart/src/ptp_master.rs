@@ -52,9 +52,11 @@ pub const PTP_EVENT_PORT: u16 = 3319;
 /// PTP general port (Follow_Up, Delay_Resp).
 pub const PTP_GENERAL_PORT: u16 = 3320;
 
-/// Fallback PTP epoch (nanoseconds): 1500 s. Used only when no grandmaster Sync
-/// is seen within 5 s, so there is no competing clock domain to jump. This
-/// fallback is untested on hardware (README, section 2; docs/ptp-clock.md,
+/// Fallback PTP epoch (nanoseconds): 1500 s. `Session` falls back to this when
+/// no grandmaster Sync is seen within its 5 s observe window (the timeout is
+/// `Session`'s argument to `observe_grandmaster_on`), so there is no competing
+/// clock domain to jump. A caller-set `SessionConfig::epoch_ns` bypasses both
+/// the observation and this fallback. This fallback is untested on hardware (README, section 2; docs/ptp-clock.md,
 /// "Epoch Adoption"). The grandmaster clock in the reference capture reads 1,520 s
 /// at its start; what that value counts is not established.
 pub const DEFAULT_EPOCH_NS: u64 = 1_500 * 1_000_000_000;

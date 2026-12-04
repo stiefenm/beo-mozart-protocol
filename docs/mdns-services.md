@@ -59,7 +59,7 @@ same keys.
 | `ver` | `dSsQBJenapvOryzvtU90IM7SI+o=` | Capability verification hash (XEP-0115 format) |
 | `txtvers` | `1` | TXT record version |
 | `spotify` | `1` | Spotify Connect capability flag |
-| `renderDelayMs` | `12` | Render delay in milliseconds (12 on the Level in the 2026-11-30 scan; the library advertises 0) |
+| `renderDelayMs` | `12` | Render delay in milliseconds (12 on a Level in the 2026-11-30 scan, 17 on an Emerge on 2026-12-04; the library advertises 0) |
 | `node` | `beocore` | Service node identifier |
 | `name` | `Kitchen` | Friendly name |
 | `jid` | `6476.0000001.12345678@products.bang-olufsen.com` | XMPP JID (Jabber ID): `{model}.{item number}.{serial}`; identifiers are placeholders |
@@ -69,11 +69,12 @@ same keys.
 ### Critical Fields
 
 **`renderDelayMs`** carries a render delay in milliseconds. The Beosound Level
-advertised 12 in the live scan of 2026-11-30 (firmware 6.5.0.26); the value of a
-Beosound Emerge is not recorded in any test of this project. The library design
-adds the offset to the PTP presentation timestamps (see
-[rtp-bede.md](rtp-bede.md#render-delay-compensation)); what a speaker does with
-the value was not measured.
+advertised 12 in the live scan of 2026-11-30 (firmware 6.5.0.26); a Beosound
+Emerge 2738 advertised 17 in a live `avahi-browse` on 2026-12-04 (firmware
+6.5.0.26). The native leader in the reference capture does not add the value to
+the BEDE stamp, and the library sends a render delay of 0 (its render-delay
+fields are deprecated). What a speaker does with the value is open (see
+[rtp-bede.md](rtp-bede.md#render-delay-compensation)).
 
 **`jid`** follows the format `{model}.{itemNumber}.{serial}@products.bang-olufsen.com`.
 The XMPP stanzas of the reference capture carry such JIDs in their `to` and

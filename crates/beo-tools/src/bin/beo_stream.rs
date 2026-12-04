@@ -69,7 +69,7 @@ use beo_tools::{
 /// Stream audio to a B&O Mozart speaker using the Beolink Multiroom protocol.
 ///
 /// Runs the full 8-step session protocol: REST JID, mDNS advertisement, PTP grandmaster observation,
-/// PTP master, SPTP responder, XMPP negotiation, heartbeat keepalive, and RTP/BEDE sender.
+/// PTP master, SPTP responder, XMPP negotiation, TCP heartbeat, and RTP/BEDE sender.
 #[derive(Parser)]
 #[command(name = "beo-stream", version)]
 struct Cli {
@@ -435,6 +435,9 @@ where
     .map_err(|e| anyhow::anyhow!("XMPP session failed: {}", e))?;
     let xmpp_info = xmpp_session.info().clone();
 
+    // Legacy clamp, kept so behaviour is unchanged; the XMPP value is always 0
+    // (deprecated field).
+    #[allow(deprecated)]
     let render_delay_ms = if xmpp_info.render_delay_ms <= 1000 {
         xmpp_info.render_delay_ms
     } else {
@@ -450,7 +453,7 @@ where
     );
 
     // ── Step 7: StartHeartbeat ───────────────────────────────────────────────
-    eprintln!("Step 7/8: Starting heartbeat keepalive...");
+    eprintln!("Step 7/8: Starting TCP heartbeat (port 1234)...");
     let speaker_ip_hb = speaker_ip.to_string();
     tokio::spawn(async move {
         if let Err(e) = heartbeat::run_heartbeat(&speaker_ip_hb).await {

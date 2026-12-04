@@ -21,7 +21,8 @@
 //! 5. `StartXmpp`: run the XMPP session negotiation
 //!    (`xmpp::start_xmpp_session`)
 //! 6. `StartHeartbeat`: run the heartbeat (`heartbeat::run_heartbeat`)
-//! 7. `StartRtp`: run the RTP audio sender (`rtp_bede::run_rtp_sender`), fed by
+//! 7. `StartRtp`: run the RTP audio sender (`rtp_bede::run_rtp_sender_with_lead`
+//!    with `SessionConfig::lead_ms` as the playout lead, default 0), fed by
 //!    `with_preroll` so `SessionConfig::preroll_secs` of silence goes first
 //!
 //! `Session` mirrors the step order and APIs of `beo-stream`. Resolving the speaker's
@@ -71,13 +72,47 @@ pub struct SessionConfig {
     /// established. [`Session::run_with_source`] sends this much dual-mono
     /// silence before the caller's audio.
     pub preroll_secs: f64,
-    /// Render delay in milliseconds for the BEDE PTP timestamp.
+    /// Render delay in milliseconds for the BEDE PTP timestamp (deprecated).
     ///
     /// Default: 0. [`Session::run_with_source`] does not read this field: it
-    /// takes the render delay from the XMPP session result (clamped to 0 when
-    /// above 1000 ms), and the XMPP session code currently sets that result to 0
-    /// (README, "Prerequisites and Caveats").
+    /// uses the render delay of the XMPP session result, which is always 0
+    /// (README, "Prerequisites and Caveats"). `Session` sends with
+    /// [`SessionConfig::lead_ms`] (default 0) through
+    /// `rtp_bede::run_rtp_sender_with_lead`; set that field to shift playout.
+    /// The native leader in the reference capture adds no render delay to the
+    /// BEDE stamp (docs/rtp-bede.md, Render Delay Compensation).
+    #[deprecated(
+        note = "never read by Session; the native leader adds no render delay to the BEDE stamp; shift playout with a lead instead (SessionConfig::lead_ms, or rtp_bede::run_rtp_sender_with_lead, beo-stream --lead-ms)"
+    )]
     pub render_delay_ms: u32,
+    /// Playout lead in milliseconds, 0 to [`crate::rtp_bede::MAX_LEAD_MS`]
+    /// (1000). Default: 0 (no lead).
+    ///
+    /// `Session::run_with_source` passes it to
+    /// `rtp_bede::run_rtp_sender_with_lead`, which seeds the send counter at the
+    /// clock plus the lead ([`crate::rtp_bede::initial_ptp_counter_ns`]). The RTP
+    /// timestamp and every BEDE ID=1 stamp are therefore the send time plus
+    /// `lead_ms` while the 10 ms send loop keeps pace (code-derived).
+    ///
+    /// Same knob and same range as `beo-stream --lead-ms` / `BEO_LEAD_MS`. A
+    /// larger value makes `run_with_source` return an error before anything is
+    /// advertised, bound or sent; it is never clamped. The field is unsigned, so
+    /// a negative lead cannot be configured (the native leader stamps about 4 ms
+    /// behind its own clock; docs/rtp-bede.md, Render Delay Compensation).
+    ///
+    /// The speaker plays at stamp + L; L is the speaker's own value and was not
+    /// measured. Whether the audible output moves by `lead_ms`, and whether a
+    /// lead reduces stutter, has not been measured: six alternating 0 / 250 ms
+    /// runs on a Beosound Level on 2026-11-30 showed no clear effect on onset
+    /// stutter.
+    ///
+    /// ```rust
+    /// use beo_mozart::session::SessionConfig;
+    /// let mut config = SessionConfig::new("192.168.1.10", "BeoBridge", "6476.0000001.12345678@products.bang-olufsen.com");
+    /// config.lead_ms = 120;
+    /// assert!(config.lead_ms <= beo_mozart::rtp_bede::MAX_LEAD_MS);
+    /// ```
+    pub lead_ms: u32,
 }
 
 impl SessionConfig {
@@ -85,7 +120,8 @@ impl SessionConfig {
     ///
     /// - `epoch_ns`: `None` (observe the current grandmaster)
     /// - `preroll_secs`: 3.0 (3 seconds silence preroll)
-    /// - `render_delay_ms`: 0
+    /// - `render_delay_ms`: 0 (deprecated)
+    /// - `lead_ms`: 0 (no playout lead)
     ///
     /// The `speaker_jid` must be resolved by the caller beforehand via REST:
     /// `GET http://{speaker_ip}/api/v1/beolink/self` → JSON `jid` field.
@@ -100,13 +136,16 @@ impl SessionConfig {
     /// assert_eq!(config.speaker_jid, "6476.0000001.12345678@products.bang-olufsen.com");
     /// assert!(config.epoch_ns.is_none());
     /// assert!((config.preroll_secs - 3.0).abs() < f64::EPSILON);
+    /// #[allow(deprecated)]
     /// assert_eq!(config.render_delay_ms, 0);
+    /// assert_eq!(config.lead_ms, 0);
     /// ```
     pub fn new(
         speaker_ip: impl Into<String>,
         speaker_name: impl Into<String>,
         speaker_jid: impl Into<String>,
     ) -> Self {
+        #[allow(deprecated)]
         Self {
             speaker_ip: speaker_ip.into(),
             speaker_name: speaker_name.into(),
@@ -114,6 +153,25 @@ impl SessionConfig {
             epoch_ns: None,
             preroll_secs: 3.0,
             render_delay_ms: 0,
+            lead_ms: 0,
+        }
+    }
+
+    /// `lead_ms` if it is at most [`crate::rtp_bede::MAX_LEAD_MS`], otherwise an
+    /// `InvalidInput` error (never clamped; same rule as `beo-stream --lead-ms`).
+    #[cfg_attr(not(feature = "tokio"), allow(dead_code))]
+    fn checked_lead_ms(&self) -> Result<u32, crate::BeoMozartError> {
+        let max = crate::rtp_bede::MAX_LEAD_MS;
+        if self.lead_ms <= max {
+            Ok(self.lead_ms)
+        } else {
+            Err(crate::BeoMozartError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "SessionConfig::lead_ms must be between 0 and {max} ms, got {}",
+                    self.lead_ms
+                ),
+            )))
         }
     }
 }
@@ -149,7 +207,7 @@ pub enum SessionStep {
     StartSptp = 3,
     /// Step 4: Run the XMPP bidirectional handshake.
     StartXmpp = 4,
-    /// Step 5: Start the TCP heartbeat keepalive to the speaker.
+    /// Step 5: Start the TCP heartbeat (port 1234) to the speaker.
     StartHeartbeat = 5,
     /// Step 6: Run the RTP/BEDE audio sender loop.
     StartRtp = 6,
@@ -249,6 +307,43 @@ async fn speaker_disconnected(mut left: tokio::sync::watch::Receiver<bool>) {
     }
 }
 
+/// Step 6 of `Session::run_with_source`: send `config.preroll_secs` of silence,
+/// then `payload_source`, with `config.lead_ms` as the playout lead.
+///
+/// Returns `InvalidInput` before sending anything when the lead is out of range.
+/// With a lead of 0 the output is byte-identical to `rtp_bede::run_rtp_sender`,
+/// which is `run_rtp_sender_with_lead` with a lead of 0.
+#[cfg(feature = "tokio")]
+async fn stream_rtp<F: FnMut() -> Vec<u8>>(
+    config: &SessionConfig,
+    socket: &tokio::net::UdpSocket,
+    target: std::net::SocketAddr,
+    clock: std::sync::Arc<crate::clock::BridgeClock>,
+    render_delay_ms: u32,
+    payload_source: F,
+) -> Result<(), crate::BeoMozartError> {
+    let lead_ms = config.checked_lead_ms()?;
+    // Silence preroll: `preroll_secs` of dual-mono silence (10 ms frames)
+    // before the caller's audio.
+    let preroll = preroll_frames(config.preroll_secs);
+    tracing::info!(
+        step = ?SessionStep::StartRtp,
+        preroll_frames = preroll,
+        lead_ms,
+        "Session: sending silence preroll"
+    );
+    crate::rtp_bede::run_rtp_sender_with_lead(
+        socket,
+        target,
+        clock,
+        render_delay_ms,
+        lead_ms,
+        crate::rtp_bede::SSRC,
+        with_preroll(preroll, payload_source),
+    )
+    .await
+}
+
 /// Session orchestrator that runs the Beolink Multiroom steps in order
 /// (see [`SessionStep`]).
 ///
@@ -322,8 +417,13 @@ impl Session {
     /// 3. `StartPtp`: spawn the PTP master, wait 2 s for BMCA propagation
     /// 4. `StartSptp`: spawn the SPTP Delay_Req responder
     /// 5. `StartXmpp`: bidirectional XMPP handshake
-    /// 6. `StartHeartbeat`: spawn the TCP heartbeat keepalive
-    /// 7. `StartRtp`: RTP/BEDE sender, `config.preroll_secs` of silence first
+    /// 6. `StartHeartbeat`: spawn the TCP heartbeat (port 1234)
+    /// 7. `StartRtp`: RTP/BEDE sender with `config.lead_ms` as the playout
+    ///    lead, `config.preroll_secs` of silence first
+    ///
+    /// Before any step runs, the method returns [`crate::BeoMozartError::Io`] of
+    /// kind `InvalidInput` when `config.lead_ms` exceeds
+    /// [`crate::rtp_bede::MAX_LEAD_MS`].
     ///
     /// The method returns when the source ends or the speaker sends a
     /// Disconnect, after closing the XMPP session. When the source ended
@@ -341,10 +441,13 @@ impl Session {
         use crate::heartbeat;
         use crate::mdns;
         use crate::ptp_master;
-        use crate::rtp_bede;
         use crate::sptp;
         use crate::xmpp;
         use crate::BeoMozartError;
+
+        // An out-of-range lead stops the run before anything is advertised,
+        // bound or sent.
+        self.config.checked_lead_ms()?;
 
         // ── Step 0: AdvertiseMdns ─────────────────────────────────────────
         info!(step = ?SessionStep::AdvertiseMdns, "Session: advertising mDNS services");
@@ -434,7 +537,9 @@ impl Session {
             xmpp::start_xmpp_session(&self.config.speaker_ip, &our_jid, &self.config.speaker_jid)
                 .await?;
         let xmpp_info = xmpp_session.info().clone();
-        // Validate render_delay_ms is within sane range before use.
+        // Legacy clamp, kept so behaviour is unchanged; the XMPP value is always 0
+        // (deprecated field).
+        #[allow(deprecated)]
         let render_delay_ms = if xmpp_info.render_delay_ms <= 1000 {
             xmpp_info.render_delay_ms
         } else {
@@ -481,18 +586,14 @@ impl Session {
 
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
 
-        // Silence preroll: `preroll_secs` of dual-mono silence (10 ms frames)
-        // before the caller's audio.
-        let preroll = preroll_frames(self.config.preroll_secs);
-        info!(step = ?SessionStep::StartRtp, preroll_frames = preroll, "Session: sending silence preroll");
-
-        let sender = rtp_bede::run_rtp_sender(
+        // With lead 0 this is byte-identical to `rtp_bede::run_rtp_sender`.
+        let sender = stream_rtp(
+            &self.config,
             &socket,
             target_addr,
             clock.clone(),
             render_delay_ms,
-            rtp_bede::SSRC,
-            with_preroll(preroll, payload_source),
+            payload_source,
         );
         let result = tokio::select! {
             r = sender => r,
@@ -563,12 +664,153 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_session_config_default_render_delay_ms() {
         let config = SessionConfig::new("192.168.1.10", "TestSpeaker", TEST_JID);
         assert_eq!(
             config.render_delay_ms, 0,
             "Default render_delay_ms must be 0"
         );
+    }
+
+    #[test]
+    fn test_session_config_default_lead_ms() {
+        let config = SessionConfig::new("192.168.1.10", "TestSpeaker", TEST_JID);
+        assert_eq!(config.lead_ms, 0, "Default lead_ms must be 0 (no lead)");
+    }
+
+    #[test]
+    fn test_checked_lead_ms_bounds() {
+        use crate::rtp_bede::MAX_LEAD_MS;
+        let mut config = SessionConfig::new("192.168.1.10", "TestSpeaker", TEST_JID);
+        for lead in [0, 1, 250, MAX_LEAD_MS] {
+            config.lead_ms = lead;
+            assert_eq!(
+                config.checked_lead_ms().unwrap(),
+                lead,
+                "lead {lead} is in range"
+            );
+        }
+        for lead in [MAX_LEAD_MS + 1, u32::MAX] {
+            config.lead_ms = lead;
+            match config.checked_lead_ms() {
+                Err(crate::BeoMozartError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+                    assert!(e.to_string().contains("lead_ms"), "message: {e}");
+                }
+                other => panic!("lead {lead} must be rejected with Io, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_configured_lead_seeds_bede_counter() {
+        use crate::rtp_bede::{
+            compute_bede_ptp_bytes, initial_ptp_counter_ns, ns_to_ptp_bytes, MAX_LEAD_MS,
+        };
+        let now: u64 = 7_000_000_000;
+        let mut config = SessionConfig::new("192.168.1.10", "TestSpeaker", TEST_JID);
+        for lead in [0, 1, 250, MAX_LEAD_MS] {
+            config.lead_ms = lead;
+            let seed = initial_ptp_counter_ns(now, config.checked_lead_ms().unwrap());
+            assert_eq!(
+                compute_bede_ptp_bytes(seed, 0),
+                ns_to_ptp_bytes(now + u64::from(lead) * 1_000_000),
+                "lead {lead} must shift the first BEDE stamp by lead ms"
+            );
+        }
+    }
+
+    /// One 312-byte frame, then end of stream.
+    #[cfg(feature = "tokio")]
+    fn one_frame_then_end() -> impl FnMut() -> Vec<u8> {
+        let mut frames = vec![vec![0x01u8; 312]];
+        move || frames.pop().unwrap_or_default()
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_configured_lead_reaches_first_bede_stamp() {
+        use crate::clock::BridgeClock;
+        use std::sync::Arc;
+
+        for lead in [0u32, 250] {
+            let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let receiver_addr = receiver.local_addr().unwrap();
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+            let mut config = SessionConfig::new("192.168.1.10", "TestSpeaker", TEST_JID);
+            config.preroll_secs = 0.0;
+            config.lead_ms = lead;
+            let clock = Arc::new(BridgeClock::new(1_000_000_000));
+
+            let t0 = clock.get_ptp_ns();
+            let result = stream_rtp(
+                &config,
+                &socket,
+                receiver_addr,
+                clock.clone(),
+                0,
+                one_frame_then_end(),
+            )
+            .await;
+            let t1 = clock.get_ptp_ns();
+            assert!(result.is_ok(), "lead {lead}: {result:?}");
+
+            let mut buf = [0u8; 512];
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv(&mut buf))
+                    .await
+                    .expect("datagram should arrive")
+                    .unwrap();
+            assert!(n >= 27, "datagram too short: {n}");
+            assert_eq!(&buf[17..19], &[0x03, 0xF9], "BEDE ID=1 prefix");
+            let stamp = u64::from_be_bytes(buf[19..27].try_into().unwrap());
+            let lead_ns = u64::from(lead) * 1_000_000;
+            assert!(
+                t0 + lead_ns <= stamp && stamp <= t1 + lead_ns,
+                "lead {lead}: stamp {stamp} not within [{}, {}]",
+                t0 + lead_ns,
+                t1 + lead_ns
+            );
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_out_of_range_lead_sends_nothing() {
+        use crate::clock::BridgeClock;
+        use std::sync::Arc;
+
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver_addr = receiver.local_addr().unwrap();
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let mut config = SessionConfig::new("192.168.1.10", "TestSpeaker", TEST_JID);
+        config.preroll_secs = 0.0;
+        config.lead_ms = crate::rtp_bede::MAX_LEAD_MS + 1;
+
+        let result = stream_rtp(
+            &config,
+            &socket,
+            receiver_addr,
+            Arc::new(BridgeClock::new(1_000_000_000)),
+            0,
+            one_frame_then_end(),
+        )
+        .await;
+        match result {
+            Err(crate::BeoMozartError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput)
+            }
+            other => panic!("out-of-range lead must be rejected with Io, got {other:?}"),
+        }
+
+        let mut buf = [0u8; 512];
+        let err = receiver
+            .try_recv(&mut buf)
+            .expect_err("no datagram may be sent for an out-of-range lead");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]

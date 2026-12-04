@@ -1,10 +1,12 @@
 //! Beolink Multiroom clock module.
 //!
 //! Provides `BridgeClock`: a monotonic clock anchored to a caller-supplied
-//! epoch (nanoseconds). The library takes the epoch from the current PTP
-//! grandmaster ([`ptp_master::observe_grandmaster_on`][crate::ptp_master])
-//! before each session (code-derived) and falls back to
-//! [`ptp_master::DEFAULT_EPOCH_NS`][crate::ptp_master] when none is seen
+//! epoch (nanoseconds). `Session` uses `SessionConfig::epoch_ns` when the
+//! caller sets it, and then does not observe the grandmaster. Otherwise it
+//! takes the epoch from the current PTP grandmaster
+//! ([`ptp_master::observe_grandmaster_on`][crate::ptp_master]) before the
+//! session (code-derived) and, when none is seen, uses
+//! [`ptp_master::DEFAULT_EPOCH_NS`][crate::ptp_master]
 //! (fallback untested on hardware). Whether a speaker accepts a different
 //! epoch is not established (docs/ptp-clock.md, "Epoch Adoption").
 //!
@@ -38,8 +40,9 @@ pub struct BridgeClock {
 impl BridgeClock {
     /// Create a new clock anchored to the given epoch.
     ///
-    /// The library passes the current PTP grandmaster's epoch in nanoseconds,
-    /// obtained via
+    /// `Session` passes `SessionConfig::epoch_ns` when the caller sets it
+    /// (no grandmaster observation then). Otherwise it passes the current PTP
+    /// grandmaster's epoch in nanoseconds, obtained via
     /// [`ptp_master::observe_grandmaster_on`][crate::ptp_master] (on
     /// [`ptp_master::PtpSockets`][crate::ptp_master]), or
     /// [`ptp_master::DEFAULT_EPOCH_NS`][crate::ptp_master] when none is

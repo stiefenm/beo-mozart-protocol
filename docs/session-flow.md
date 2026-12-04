@@ -153,8 +153,9 @@ it with the features returned in disco#info is untested (see Open Questions).
 The `renderDelayMs` field carries a render delay in milliseconds. A live scan of a
 Beosound Level on 2026-11-30 (firmware 6.5.0.26) showed `renderDelayMs=12`. The
 library advertises 0 and sessions with that value worked (code-derived; live test,
-2026-12-01). The value of a Beosound Emerge is not recorded in this project's test
-records.
+2026-12-01). A Beosound Emerge 2738 advertised `renderDelayMs=17` in a live
+`avahi-browse` on 2026-12-04 (firmware 6.5.0.26). What a speaker uses the value
+for is open (see [rtp-bede.md](rtp-bede.md#render-delay-compensation)).
 
 ### 2.2 `_bangolufsen._tcp` (port 80)
 

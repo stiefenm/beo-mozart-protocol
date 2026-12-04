@@ -41,6 +41,27 @@
 //!
 //! The async `run_rtp_sender` function (behind the `tokio` feature) drives the
 //! UDP send loop at 100 packets/second (10 ms frames).
+//!
+//! ## Presentation timing
+//!
+//! The native leader stamps the BEDE ID=1 value at about its own SPTP clock minus
+//! about 4 ms (-4.56 ms against the Sync values, -4.14 ms against the Follow_Up
+//! values; minimum-delay envelope over the reference capture, constant over the
+//! session) and adds no render delay. This crate stamps a counter seeded at the
+//! clock plus `lead_ms` and advanced 10 ms per packet (code-derived). Measured
+//! with a lead of 0 on 2026-12-04 against a Beosound Level 6476, firmware
+//! 6.5.0.26, the stamp is -0.75 ms against the sender's own SPTP replies
+//! (envelope) and -1.3 ms (median), with no drift. The crate does not reproduce
+//! the native -4 ms, because its cause is unknown.
+//!
+//! The listener plays at stamp + L. L is the speaker's own value: it is not on the
+//! wire and was not measured. The render-delay parameters of this module are
+//! deprecated (pass 0); the lead (`SessionConfig::lead_ms` for `Session`, `lead_ms`
+//! of `run_rtp_sender_with_lead`, or `beo-stream --lead-ms`) is the way to shift
+//! playout time. `Session` uses `SessionConfig::lead_ms`, default 0.
+//!
+//! Reproduce the figures with `python3 -I tools/bede_lead.py <capture.pcap>`;
+//! details in docs/rtp-bede.md, Render Delay Compensation.
 
 use std::sync::atomic::AtomicU64;
 
@@ -162,8 +183,12 @@ pub fn compute_rtp_ts(ptp_counter_ns: u64) -> u32 {
 /// Compute the BEDE PTP bytes with an added render delay offset.
 ///
 /// Adds `render_delay_ms * 1_000_000` nanoseconds to `ptp_counter_ns`
-/// before encoding as a 10-byte BEDE extension field. This pre-compensates
-/// for the speaker's audio pipeline latency.
+/// before encoding as a 10-byte BEDE extension field.
+///
+/// **Deprecated parameter `render_delay_ms`:** the native leader adds no render
+/// delay to the BEDE stamp (docs/rtp-bede.md, Render Delay Compensation), and the
+/// sender always passes 0. Callers pass 0; to shift playout time, seed the counter
+/// with a lead via [`initial_ptp_counter_ns`].
 ///
 /// # Example
 ///
@@ -173,6 +198,8 @@ pub fn compute_rtp_ts(ptp_counter_ns: u64) -> u32 {
 /// let with_delay = compute_bede_ptp_bytes(10_000_000, 10);
 /// // 10 ms render delay adds 10_000_000 ns
 /// assert_ne!(without_delay, with_delay);
+/// // A render delay of 0 (the only value the sender uses) adds nothing
+/// assert_eq!(compute_bede_ptp_bytes(10_000_000, 0), without_delay);
 /// ```
 pub fn compute_bede_ptp_bytes(ptp_counter_ns: u64, render_delay_ms: u32) -> [u8; 10] {
     let offset_ns = ptp_counter_ns + render_delay_ms as u64 * 1_000_000;
@@ -181,9 +208,12 @@ pub fn compute_bede_ptp_bytes(ptp_counter_ns: u64, render_delay_ms: u32) -> [u8;
 
 /// Sanity limit, in milliseconds, for the optional playout lead.
 ///
-/// This matches the `[0, 1000]` range already applied to `render_delay_ms`. It is a
-/// guard against typos, **not** a measured hardware limit: how large a lead a speaker's
-/// scheduling window accepts has not been measured.
+/// This matches the `[0, 1000]` range of the legacy render-delay clamp (the
+/// render-delay value is deprecated and always 0). It is a guard against typos,
+/// **not** a measured hardware limit: how large a lead a speaker's scheduling window
+/// accepts has not been measured. `beo-stream --lead-ms` and
+/// [`SessionConfig::lead_ms`](crate::session::SessionConfig::lead_ms) reject values
+/// above it; they are never clamped.
 pub const MAX_LEAD_MS: u32 = 1000;
 
 /// Starting value for the sender's fixed-increment `ptp_counter_ns`, with an optional
@@ -199,6 +229,13 @@ pub const MAX_LEAD_MS: u32 = 1000;
 /// latency.
 ///
 /// `lead_ms == 0` returns `now_ns` unchanged, which is the default behaviour.
+///
+/// The BEDE stamp is therefore the send time plus `lead_ms` while the 10 ms send loop
+/// keeps pace (code-derived). A lead of 0 matches the native leader, which does not
+/// stamp ahead of its clock: measured with a lead of 0 on 2026-12-04 against a
+/// Beosound Level 6476, firmware 6.5.0.26, the stamp is -0.75 ms against the sender's
+/// own SPTP replies (envelope), with no drift (docs/rtp-bede.md, Render Delay
+/// Compensation).
 ///
 /// **Unverified tunable.** The lead is opt-in. In six alternating 0 ms / 250 ms runs
 /// against a Beosound Level on 2026-11-30 it had no clear effect on the onset stutter,
@@ -323,6 +360,10 @@ pub const MAX_CONSECUTIVE_SEND_ERRORS: u32 = 300;
 /// Equivalent to [`run_rtp_sender_with_lead`] with a playout lead of 0 ms.
 /// Like that function it tolerates transient send errors (see
 /// [`run_rtp_sender_with_stats`]).
+///
+/// **Deprecated parameter `render_delay_ms`:** always pass 0. It is kept for API
+/// compatibility; the native leader adds no render delay to the BEDE stamp. Use
+/// `lead_ms` of [`run_rtp_sender_with_lead`] to shift playout time.
 #[cfg(feature = "tokio")]
 pub async fn run_rtp_sender<F>(
     socket: &tokio::net::UdpSocket,
@@ -361,6 +402,10 @@ where
 /// **Behaviour change:** a transient `send_to` failure no longer aborts the stream. It is
 /// logged and skipped; only [`MAX_CONSECUTIVE_SEND_ERRORS`] failures in a row end the run
 /// with an error. Use [`run_rtp_sender_with_stats`] to observe the counts.
+///
+/// **Deprecated parameter `render_delay_ms`:** always pass 0. It is kept for API
+/// compatibility; the native leader adds no render delay to the BEDE stamp. Use
+/// `lead_ms` to shift playout time.
 #[cfg(feature = "tokio")]
 pub async fn run_rtp_sender_with_lead<F>(
     socket: &tokio::net::UdpSocket,
@@ -398,6 +443,10 @@ where
 /// packet) so the timeline stays regular. After [`MAX_CONSECUTIVE_SEND_ERRORS`]
 /// consecutive failures the function returns [`crate::BeoMozartError::Io`] with the last
 /// error.
+///
+/// **Deprecated parameter `render_delay_ms`:** always pass 0. It is kept for API
+/// compatibility; the native leader adds no render delay to the BEDE stamp. Use
+/// `lead_ms` to shift playout time.
 #[cfg(feature = "tokio")]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_rtp_sender_with_stats<F>(
