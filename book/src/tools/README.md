@@ -31,4 +31,4 @@ Binaries are placed in `target/release/`.
 
 ## Pre-built Binaries
 
-Download pre-built binaries for Linux (x86_64/aarch64) and macOS (arm64/x86_64) from the [GitHub Releases](https://github.com/stiefenm/beo-mozart-protocol/releases) page. Windows binaries are available for `beo-discover` and `beo-sniff`; `beo-stream` requires avahi (Linux/macOS only) and `beo-pcap` requires libpcap (Linux/macOS only).
+Download pre-built binaries for Linux (x86_64/aarch64) and macOS (arm64/x86_64) from the [GitHub Releases](https://github.com/stiefenm/beo-mozart-protocol/releases) page. Windows binaries are available for `beo-discover` and `beo-sniff`; `beo-stream` requires avahi (Linux/macOS only) and `beo-pcap` requires libpcap (Linux/macOS only). macOS builds are best effort: a release can lack some macOS binaries (v0.2.0 lacks `beo-sniff` for x86_64 and `beo-discover` for arm64); build those from source.

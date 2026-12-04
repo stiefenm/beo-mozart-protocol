@@ -1,6 +1,6 @@
 [package]
 name = "beo-tools"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.88"
 description = "CLI tools for B&O Mozart platform: discovery, streaming, pcap analysis, live sniffing"
@@ -8,7 +8,7 @@ description = "CLI tools for B&O Mozart platform: discovery, streaming, pcap ana
 [features]
 default = []
 pcap-analysis = ["dep:pcap", "dep:etherparse"]
-codec-lc3plus = ["dep:liblc3-sys", "beo-mozart/codec-lc3plus"]
+codec-lc3plus = ["beo-mozart/codec-lc3plus"]
 
 [[bin]]
 name = "beo-discover"
@@ -35,7 +35,6 @@ required-features = ["pcap-analysis"]
 
 [dependencies]
 beo-mozart = { path = "../beo-mozart", default-features = false, features = ["tokio"] }
-liblc3-sys = { path = "../liblc3-sys", optional = true }
 anyhow = { workspace = true }
 # "signal" is enabled here only (never in [workspace.dependencies]) so the async-agnostic
 # beo-mozart library and its consumers do not get tokio's signal support.

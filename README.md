@@ -42,19 +42,19 @@ Four command-line tools for discovering, streaming to, and analyzing B&O Mozart 
 | `beo-pcap` | Decode and analyze Mozart protocol traffic from `.pcap` capture files (Linux/macOS) |
 | `beo-sniff` | Monitor live PTP, SPTP, and RTP/BEDE traffic — no root required |
 
-Pre-built binaries for Linux and macOS are available on [GitHub Releases](https://github.com/stiefenm/beo-mozart-protocol/releases).
+Pre-built binaries for Linux and macOS are available on [GitHub Releases](https://github.com/stiefenm/beo-mozart-protocol/releases). macOS builds are best effort: a release can lack some macOS binaries (v0.2.0 lacks two); build those from source.
 
 ## Using the library
 
-The [`beo-mozart`](crates/beo-mozart) crate (version 0.2.0, Rust 1.88 or newer, not published on crates.io) implements the steps of [Building an Integration](#building-an-integration) below, and the `beo-stream` tool is built on it (code-derived). Depend on it as a git dependency pinned to the release tag:
+The [`beo-mozart`](crates/beo-mozart) crate (version 0.2.1, Rust 1.88 or newer, not published on crates.io) implements the steps of [Building an Integration](#building-an-integration) below, and the `beo-stream` tool is built on it (code-derived). Depend on it as a git dependency pinned to the release tag:
 
 ```toml
 [dependencies]
-beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.0", default-features = false, features = ["tokio"] }
+beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.1", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-`default-features = false` skips the default `codec-lc3plus` feature, which compiles the C library liblc3 although no code in the crate calls it (code-derived). The `tokio` feature enables `Session` and the async `run_*` functions.
+`default-features = false` skips the default `codec-lc3plus` feature. That feature compiles the C library liblc3 (a C compiler is needed) and enables the crate's LC3plus encoder, the `codec` module, added in version 0.2.1; add `"codec-lc3plus"` to `features` to use it (code-derived). The `tokio` feature enables `Session` and the async `run_*` functions.
 
 Changes between versions, including breaking ones, are listed in [CHANGELOG.md](CHANGELOG.md). Version 0.2.0 makes `SessionConfig` `#[non_exhaustive]`, so build it with `SessionConfig::new` and then set its fields; a `match` on the error enum `BeoMozartError` now needs a wildcard arm.
 
@@ -65,11 +65,12 @@ Changes between versions, including breaking ones, are listed in [CHANGELOG.md](
 | `ptp_master` | [PTP Clock Sync](docs/ptp-clock.md) |
 | `xmpp` | [Session Flow](docs/session-flow.md) (stanza builders and session runner) |
 | `rtp_bede` | [RTP/BEDE Audio Transport](docs/rtp-bede.md) |
+| `codec` | [Codec Negotiation](docs/codecs.md) (LC3plus HR encoders, feature `codec-lc3plus`) |
 | `mdns` | [mDNS Services](docs/mdns-services.md) |
 | `heartbeat` | [Heartbeat](docs/heartbeat.md) |
 | `session` | [Session Flow](docs/session-flow.md) (runs all of the above in order) |
 
-**The crate has no LC3plus encoder.** `Session::run_with_source` takes a closure that returns one pre-encoded 312-byte dual-mono LC3plus frame (two 156-byte halves, 10 ms of audio) per call; an empty `Vec` ends the stream (code-derived). The encoder `beo-stream` uses is `Lc3PlusEncoder` in the [`beo-tools`](crates/beo-tools/src/lib.rs) crate, and [`beo_stream.rs`](crates/beo-tools/src/bin/beo_stream.rs) is the reference flow for producing and sending frames.
+**Encoding audio.** `Session::run_with_source` takes a closure that returns one pre-encoded 312-byte dual-mono LC3plus frame (two 156-byte halves, 10 ms of audio) per call; an empty `Vec` ends the stream (code-derived). With the `codec-lc3plus` feature, [`codec::Lc3PlusStereoEncoder`](crates/beo-mozart/src/codec.rs) encodes 10 ms of interleaved 48 kHz 16-bit stereo PCM (960 samples) into that frame, the left channel's half first; which half a speaker plays on its left has not been tested. `beo-stream` uses the same encoder, and [`beo_stream.rs`](crates/beo-tools/src/bin/beo_stream.rs) is the reference flow for producing and sending frames.
 
 The long form, with the runnable session example and its evidence, is [book/src/library.md](book/src/library.md).
 
