@@ -135,5 +135,5 @@ jobs:
           args: >-
             --config lychee.toml --offline --include-fragments --no-progress
             --root-dir ${{ github.workspace }}
-            README.md TESTING.md CONTRIBUTING.md COMPATIBILITY.md
+            README.md TESTING.md CONTRIBUTING.md COMPATIBILITY.md CHANGELOG.md
             'docs/*.md' 'book/src/**/*.md'

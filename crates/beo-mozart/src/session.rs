@@ -37,6 +37,30 @@
 ///
 /// Pass to `Session::new` to create a session orchestrator (requires `tokio` feature).
 ///
+/// # Construction
+///
+/// The struct is `#[non_exhaustive]`. Outside this crate, create it with
+/// [`SessionConfig::new`] and then assign the public fields you want to change.
+/// A struct literal, or `..` update syntax on the result of `new`, does not
+/// compile there. This lets later versions add fields without a breaking release.
+///
+/// This does not compile outside the crate:
+///
+/// ```compile_fail
+/// use beo_mozart::session::SessionConfig;
+/// #[allow(deprecated)]
+/// let config = SessionConfig {
+///     speaker_ip: String::from("192.168.1.10"),
+///     speaker_name: String::from("BeoBridge"),
+///     speaker_jid: String::from("6476.0000001.12345678@products.bang-olufsen.com"),
+///     epoch_ns: None,
+///     preroll_secs: 3.0,
+///     render_delay_ms: 0,
+///     lead_ms: 0,
+/// };
+/// # let _ = config;
+/// ```
+///
 /// # Example
 ///
 /// ```rust
@@ -46,6 +70,7 @@
 /// assert_eq!(config.speaker_name, "BeoBridge");
 /// assert!((config.preroll_secs - 3.0).abs() < f64::EPSILON);
 /// ```
+#[non_exhaustive]
 pub struct SessionConfig {
     /// IP address of the target speaker.
     pub speaker_ip: String,

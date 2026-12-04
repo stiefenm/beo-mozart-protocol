@@ -23,15 +23,17 @@ The crate is async only behind the `tokio` feature: `Session` and the `run_*` fu
 
 ## Add it as a dependency
 
-The crate is version 0.1.0, needs Rust 1.88 or newer, and is not published on crates.io (code-derived: `crates/beo-mozart/Cargo.toml`). Depend on it as a git dependency pinned to the release tag, not to a branch:
+The crate is version 0.2.0, needs Rust 1.88 or newer, and is not published on crates.io (code-derived: `crates/beo-mozart/Cargo.toml`). Depend on it as a git dependency pinned to the release tag, not to a branch:
 
 ```toml
 [dependencies]
-beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.1.0", default-features = false, features = ["tokio"] }
+beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 `default-features = false` skips the default `codec-lc3plus` feature. That feature compiles the C library liblc3 (through the `liblc3-sys` crate), and no code in `beo-mozart` calls it (code-derived). Leave it off unless you want the C build for your own purposes. The `tokio` feature enables `Session` and the async `run_*` functions; without it they are not compiled in (code-derived: they sit behind `#[cfg(feature = "tokio")]`).
+
+The changes from 0.1.0 to 0.2.0, including the breaking ones, are listed in [CHANGELOG.md](https://github.com/stiefenm/beo-mozart-protocol/blob/main/CHANGELOG.md).
 
 ## Run a session
 
@@ -63,7 +65,9 @@ let session = Session::new(config);
 let result = session.run_with_source(source).await;
 ```
 
-**Playout lead.** `SessionConfig::new` sets `lead_ms` to 0, and the example does not change it. To stamp every packet N ms after its send time, set `config.lead_ms` to N (-1000 to 1000, `rtp_bede::MIN_LEAD_MS` to `rtp_bede::MAX_LEAD_MS`) before `Session::new(config)`; when N is outside that range, `run_with_source` returns an error before anything is advertised or sent (code-derived). A negative N stamps every packet that many ms before its send time, for a sync group in which the speaker plays later than the other players (code-derived). If the magnitude of N exceeds the speaker's playout offset L, packets arrive after their play time. The expected result is dropouts or silence; this is untested. It is the same knob as `beo-stream --lead-ms` ([beo-stream](tools/beo-stream.md)). The speaker plays at stamp + L. L is the speaker's own value and was not measured, and whether the audible output moves by N has not been measured ([RTP/BEDE, Render Delay Compensation](protocols/rtp-bede.md#render-delay-compensation)). The field is newer than the `v0.1.0` tag pinned in "Add it as a dependency": with that tag it does not exist (code-derived).
+**Building `SessionConfig`.** `SessionConfig` is `#[non_exhaustive]`. Outside the crate, create it with `SessionConfig::new` and then assign the public fields you want to change, on a `let mut` binding (for example `config.lead_ms = 120;`). A struct literal or `..` update syntax does not compile, so later versions can add fields without breaking your code (code-derived). `XmppSessionInfo` and `rtp_bede::RtpSenderStats` are `#[non_exhaustive]` too: read their fields as before, create `RtpSenderStats` with `RtpSenderStats::default()`, and write `..` in patterns that destructure them. The error enum `BeoMozartError` is `#[non_exhaustive]` as well, so a `match` on it needs a wildcard arm (code-derived).
+
+**Playout lead.** `SessionConfig::new` sets `lead_ms` to 0, and the example does not change it. To stamp every packet N ms after its send time, set `config.lead_ms` to N (-1000 to 1000, `rtp_bede::MIN_LEAD_MS` to `rtp_bede::MAX_LEAD_MS`) before `Session::new(config)`; when N is outside that range, `run_with_source` returns an error before anything is advertised or sent (code-derived). A negative N stamps every packet that many ms before its send time, for a sync group in which the speaker plays later than the other players (code-derived). If the magnitude of N exceeds the speaker's playout offset L, packets arrive after their play time. The expected result is dropouts or silence; this is untested. It is the same knob as `beo-stream --lead-ms` ([beo-stream](tools/beo-stream.md)). The speaker plays at stamp + L. L is the speaker's own value and was not measured, and whether the audible output moves by N has not been measured ([RTP/BEDE, Render Delay Compensation](protocols/rtp-bede.md#render-delay-compensation)). The field was added in version 0.2.0 and does not exist in 0.1.0 (code-derived).
 
 The full example is [examples/session.rs](https://github.com/stiefenm/beo-mozart-protocol/blob/main/crates/beo-mozart/examples/session.rs). A second example, [examples/discover.rs](https://github.com/stiefenm/beo-mozart-protocol/blob/main/crates/beo-mozart/examples/discover.rs), browses mDNS for `_beocore._tcp` for 10 seconds (`cargo run -p beo-mozart --example discover`). No hardware record exists for it.
 
