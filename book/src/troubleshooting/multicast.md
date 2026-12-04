@@ -1,6 +1,6 @@
 # Multicast on WLAN
 
-A Beolink Multiroom session needs multicast traffic to work between the sender and the speaker. When it does not, `beo-stream` fails after a long wait with no hint about the network. This page describes the symptom, a diagnostic that needs no audio, and the workarounds that have been tried. The cause is not established; see [Open Questions](#open-questions).
+A Beolink Multiroom session needs multicast traffic to work between the sender and the speaker. When it does not, `beo-stream` fails after a long wait with no hint about the network. This page describes the symptom, a diagnostic that needs no audio, and the network settings worth checking. The cause of the failures seen so far is not established; see [Open Questions](#open-questions).
 
 Evidence labels used on this page follow the project convention: **observed** (seen on hardware, with date), **code-derived** (follows from a specification or from the code, not seen on hardware), **hypothesis** and **untested**.
 
@@ -59,7 +59,7 @@ $ beo-discover probe --timeout 5 --json
 }
 ```
 
-This run is only an example of the output format. The speakers' state at the time (powered, network standby, asleep) was not established, so it does not show that multicast failed on that network. **Confirmed on hardware.** Evidence level: **observed** (2026-12-04, local time). On the maintainer's network, with a Beosound Level (6476) and a Beosound Emerge (2738), both reporting firmware 6.5.0.26 in the `beo-discover scan --json` output, the first probe run listed both speakers and exited 0. Neither speaker had to be woken for the check: both answered `GET /api/v1/state/power` with `on` just before the run, and the check sent no audio and did not change any speaker setting. A cross-check with `avahi-browse -tr _beocore._tcp` resolved the same two services on port 5222. The same result was seen in 3 of 3 runs on 2026-12-02 after the router change described under [Observed cases](#observed-cases). Addresses and JIDs below are placeholders.
+This run is only an example of the output format. The speakers' state at the time (powered, network standby, asleep) was not established, so it does not show that multicast failed on that network. **Confirmed on hardware.** Evidence level: **observed** (2026-12-04, local time). On the maintainer's network, with a Beosound Level (6476) and a Beosound Emerge (2738), both reporting firmware 6.5.0.26 in the `beo-discover scan --json` output, the first probe run listed both speakers and exited 0. Neither speaker had to be woken for the check: both answered `GET /api/v1/state/power` with `on` just before the run, and the check sent no audio and did not change any speaker setting. A cross-check with `avahi-browse -tr _beocore._tcp` resolved the same two services on port 5222. Addresses and JIDs below are placeholders.
 
 ```
 $ beo-discover probe --timeout 5
@@ -95,58 +95,23 @@ If the browser lists the speakers while the probe reports none, suspect the host
 
 Evidence level: **code-derived** (the reply path follows from RFC 6762 section 6.7). A firewall dropping these replies has not been observed on hardware.
 
-## Workarounds
+## Network settings to check
 
-Each entry carries its own evidence level. None of them is a confirmed fix.
+mDNS (224.0.0.251) and PTP (224.0.0.107) use link-local multicast groups. They are never routed, and every switch and access point between the sender and the speaker has to forward them. Home routers, mesh systems and managed switches have several features that change how multicast is delivered. The entries below are general network background. None of them has been tested with Mozart speakers, so for this platform each one is a **hypothesis** unless marked otherwise.
 
-- **2.4 GHz WLAN standard changed from Wi-Fi 6 to Wi-Fi 4.** Observed to fix the failure once on 2026-12-01 (FRITZ!Box 5530 Fiber with two FRITZ!Repeaters, one SSID for both bands). Before the change neither speaker answered multicast mDNS queries (0 of 8, while 13 other hosts on the network did); after it both answered 4 of 4 and the inbound connection appeared. The change also re-associated every client, so which of the two effects mattered is not separated. Evidence level: **hypothesis**. On 2026-12-02, with the 2.4 GHz band still on Wi-Fi 4 (802.11n), the Level again did not answer (**observed**; see [Observed cases](#observed-cases)). So Wi-Fi 4 did not prevent the failure in that case.
-- **IPTV optimisation (AVM TR-064 parameter `X_AVM-DE_IPTVoptimize`) switched on.** Observed on 2026-12-02 to have no effect on the failure (0 of 7 probe runs listed the Level afterwards). Evidence level: **observed** (no effect).
-- **5 GHz WLAN standard set to Wi-Fi 5.** The maintainer's notes of 2026-12-01 list the tested speakers as 802.11 a/b/g/n/ac (no Wi-Fi 6); this was not checked against B&O's specification. Evidence level: **unverified hypothesis**, not tried.
-- **Wired Ethernet to the speaker.** The maintainer's notes of 2026-12-01 list a 10/100 Ethernet port on both tested models (not checked against B&O's specification), which would avoid WLAN multicast handling. Evidence level: **untested hypothesis**.
-
-## Observed cases
-
-### 2026-12-02: one speaker does not answer multicast queries
-
-**Setup.** The router is a FRITZ!Box 5530 Fiber (FRITZ!OS 8.24 beta at the start, 8.25 at the end). Two FRITZ!Repeater 1200 AX (firmware 8.51) each keep a 2.4 GHz and a 5 GHz uplink to the router at the same time. At the start there was one SSID for both bands, and the router's 2.4 GHz band ran Wi-Fi 4 (802.11n). Both speakers report firmware 6.5.0.26 in the `X-Mozart-Version` header of the REST API. At the start the Beosound Level was on the router's own 2.4 GHz access point, the Beosound Emerge on a 5 GHz access point of repeater 2, and the host running the probe on a 5 GHz access point of repeater 1.
-
-**Failure.** Evidence level: **observed** (2026-12-02). The probe listed the Emerge in every run and the Level in none, across many runs, including runs after a power cycle of the Level alone. The Level answered unicast (ping and the REST API). The Level's own multicast traffic reached the host, and each packet arrived twice. Queries sent from port 5353 (as `avahi-browse` does) also went unanswered by the Level, while the Emerge and about 15 other hosts on the LAN answered. No session was run in this state, so this entry makes no statement about `beo-stream`.
-
-**Changes, in order.**
-
-| # | Change | Level | Emerge | Result |
-|---|--------|-------|--------|--------|
-| 1 | Level power-cycled by hand, nothing else changed | 0 of 4 runs | 4 of 4 | no effect |
-| 2 | IPTV optimisation switched on for both bands through the AVM TR-064 interface (parameter `X_AVM-DE_IPTVoptimize`; the router's web interface has no such option) | 0 of 7 runs | 7 of 7 | no effect, kept |
-| 3 | Host pinned to the router's own 5 GHz access point, then to its 2.4 GHz access point (the Level's radio) | 0 of 3, then 0 of 3 runs | 3 of 3 each | no effect, reverted |
-| 4 | Router updated from FRITZ!OS 8.24 beta to 8.25 stable and rebooted; the Level was power-cycled at about the same time | 4 of 4 runs | 4 of 4 | both answer |
-
-**Kept, and result.** The final configuration is FRITZ!OS 8.25 stable on the router, IPTV optimisation on, Wi-Fi 4 still set on the 2.4 GHz band, one SSID for both bands. Evidence level: **observed** (2026-12-02): in three rounds after the update (3 of 3 pinned runs each, for both speakers), the plain probe listed both speakers and exited 0. After the update both speakers were on 2.4 GHz access points (the Level on the router, the Emerge on repeater 2); the Level's duplicated multicast packets were not seen again. The Level also stayed reachable in `networkStandby` for about 7 minutes and answered the probe 3 of 3 afterwards; this does not show stability over a longer standby. About 80 minutes after the update the Level again stopped answering multicast queries while it still answered unicast (**observed**, 2026-12-02), so the update did not fix the failure.
-
-```
-$ beo-discover probe --timeout 5
-Sent PTR query for _beocore._tcp.local to 224.0.0.251:5353 from 0.0.0.0:54685
-  192.168.1.10  answers: 1  instances: 6476.0000001.12345678@products.bang-olufsen.com._beocore._tcp.local
-  192.168.1.20  answers: 1  instances: 2738.0000001.87654321@products.bang-olufsen.com._beocore._tcp.local
-$ echo $?
-0
-```
-
-**Cause.** Not determined. The failure recurred with the final configuration, so none of the changes in the table is a fix. The router's multicast handling is listed as an open question only.
+- **Same network segment.** The sender and the speaker must be on the same subnet and VLAN. Guest networks and client or AP isolation usually block traffic between WLAN clients, multicast included.
+- **Multicast delivery on the WLAN.** An access point buffers group-addressed frames for clients in power-save mode and sends them after a DTIM beacon; some access points convert multicast to unicast per client instead. Both paths are separate from ordinary unicast delivery. If a speaker answers unicast (ping, the REST API) but not the probe, suspect the multicast path to that client rather than the speaker.
+- **IGMP snooping.** Switches and access points with IGMP snooping forward a multicast group only to ports whose clients joined it. Link-local groups such as 224.0.0.251 and 224.0.0.107 are meant to be flooded (RFC 4541), but implementations differ.
+- **Re-association as a test.** Evidence level: **observed** (2026-12-01 and 2026-12-02, one home network): a WLAN setting change or a router restart that made every client re-associate restored multicast to the affected speaker for a while, and the failure later returned. Such a change is a way to confirm that the fault sits in the network's multicast delivery, not a fix.
+- **Wired Ethernet to the speaker.** The maintainer's notes of 2026-12-01 list a 10/100 Ethernet port on both tested models (not checked against B&O's specification). A cable avoids WLAN multicast handling altogether. Evidence level: **untested hypothesis**.
 
 ## Open Questions
 
-**Q: Why did multicast stop reaching the speakers on 2026-12-01?**
-The failure was seen once and went away after a WLAN change that also re-associated every client. The cause is unknown until the failure is reproduced, for example by switching the 2.4 GHz band back to Wi-Fi 6 and repeating the probe. On 2026-12-02 a failure with the 2.4 GHz band already on Wi-Fi 4 occurred (see [Observed cases](#observed-cases)), so Wi-Fi 4 was not a fix there. Whether the two failures share a cause is open; no round tested it.
-
-**Q: Did the router's multicast handling play a part in the 2026-12-02 failure?**
-After the firmware update the router's WLAN carried IGMPv3 membership reports from the Level for 224.0.0.251. They were not captured before the update, so nothing is known about the state on the beta. This is an observation, not a cause.
-
-**Q: Why did each multicast packet of the Level arrive twice while it was failing?**
-The duplicates were seen in one capture during the failure and in none of the captures after the update. The reason is unknown.
+**Q: What caused the observed multicast failures?**
+On 2026-12-01 and 2026-12-02 a speaker on WLAN stopped answering multicast queries while it still answered unicast, on the maintainer's home network. Re-association of the clients restored multicast for a while each time. The cause was not determined, and whether the speaker plays any part in it is open.
 
 **Q: Does the Level stay reachable over a long standby?**
-On the same day the Level was reported to drop off the WLAN in network standby (ping and REST failed). A 7-minute check after the update did not reproduce this. Longer periods are untested.
+On 2026-12-02 the Level was reported to drop off the WLAN in network standby (ping and REST failed). A 7-minute check later that day did not reproduce this. Longer periods are untested.
 
 **Q: Does a host firewall drop the probe's unicast replies in practice?**
 The reply path suggests it can (see [Host firewall](#host-firewall)), but no such case has been captured.
