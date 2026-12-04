@@ -167,7 +167,7 @@ this project (see Open Questions).
 ## Advertising as a Beolink Leader
 
 The library advertises both `_beocore._tcp` and `_bangolufsen._tcp` (code-derived,
-`beo_mozart::mdns::advertise_services`), and the 2026-12-01 hardware runs with
+`beo_mozart::mdns::advertise_services` and `beo_mozart::mdns::advertise_services_with`), and the 2026-12-01 hardware runs with
 both completed. Whether a speaker needs both, or only `_beocore._tcp`, was not
 tested: no run hid only one of them (see Open Questions).
 
@@ -215,6 +215,12 @@ TXT records:
   ba=00:00:00:00:00:04
 ```
 
+The service name depends on the library's backend (code-derived): the avahi
+backend publishes `{our_name}-{run_id}` with the fifteen TXT keys shown; the
+mdns-sd backend publishes `{slug}-mdns` (`our_name` lower-cased, spaces replaced
+by hyphens) and adds a `jid={our_jid}` key. Both use the JID as the
+`_beocore._tcp` service name.
+
 The library's `tn=9999` and dummy MAC addresses mark its advertisement as a
 non-speaker device (design intent, code-derived). It uses `fv=6.2.0.44`, the
 version in the reference capture; whether a speaker checks `fv` is untested.
@@ -235,11 +241,18 @@ synthetic values; the type numbers of the two tested speakers are `6476` and
 
 On Linux, `avahi-publish-service` is the **recommended** method for mDNS
 advertisement. It uses the system avahi-daemon which integrates with the
-OS network stack. Every `beo-stream` hardware run so far used
-`avahi-publish-service`. The library path advertised nothing until 2026-12-01
-because its services had no addresses (see
+OS network stack. Every `beo-stream` hardware run before 2026-12-01 used
+`avahi-publish-service`. The library's mdns-sd path advertised nothing until
+2026-12-01 because its services had no addresses (see
 [Alternative: mdns-sd](#alternative-mdns-sd-rust)). How speakers respond to the
-two once both announce has not been measured. Example invocations:
+two once both announce has not been measured.
+
+The library implements this path as `MdnsBackend::Avahi` of
+`beo_mozart::mdns::advertise_services_with`; `MdnsBackend::Auto`, the default of
+that function and of `Session`, chooses it when `avahi-publish-service` is on
+`PATH` and avahi-daemon is reachable (code-derived). The example invocations
+below are the library's arguments, shortened (it passes every TXT key listed
+above):
 
 ```bash
 # _beocore._tcp
@@ -410,6 +423,13 @@ not verified at packet level.
 **Q: Does a stale entry from a process that could not send goodbyes (for example after SIGKILL) reproduce the failure on its own?**
 Not tested. A killed process cannot withdraw its instance.
 
+**Q: Does a `Session` that advertises through avahi-daemon reach an XMPP session with a speaker?**
+Not tested. `Session` uses the avahi backend since version 0.2.1 when
+avahi-daemon is reachable; its arguments are those of the `beo-stream` hardware
+runs. No run of `Session` with that backend against a speaker is recorded,
+neither on a host with avahi-daemon (for example Raspberry Pi OS on aarch64) nor
+with the mdns-sd fallback on a host without it.
+
 **Q: Does the `beo-stream` mdns-sd path withdraw its advertisement on SIGINT and SIGTERM?**
 The earlier SIGINT and SIGTERM hardware runs used `avahi-publish-service`. That
 the in-process guard is dropped, and the goodbye sent, on those signals on the
@@ -428,11 +448,16 @@ avahi-daemon (SO_REUSEADDR and SO_REUSEPORT) and announces by multicast. The
 earlier Python `zeroconf` observation was not re-examined and its cause is
 unknown (see Open Questions).
 
-**Recommendation.** `beo-stream` keeps preferring `avahi-publish-service` on
-Linux because it has the longer track record: every `beo-stream` hardware run
-before 2026-12-01 used it. The library path (mdns-sd with `enable_addr_auto()`,
-used by `Session` and by the `beo-stream` fallback) was run against a speaker
-for the first time on 2026-12-01; see the hardware records below.
+**Recommendation.** The library (`Session`, through `advertise_services_with`
+with `MdnsBackend::Auto`) and `beo-stream` prefer `avahi-publish-service` when it
+is on `PATH` and avahi-daemon's socket (`/run/avahi-daemon/socket` or
+`/var/run/avahi-daemon/socket`) accepts a connection, because that path has the
+longer hardware track record: every `beo-stream` hardware run before 2026-12-01
+used it. Otherwise they use mdns-sd with `enable_addr_auto()`, which was run
+against a speaker for the first time on 2026-12-01 (by `Session` and by the
+`beo-stream` fallback); see the hardware records below. Both backends work next
+to a running avahi-daemon (see the corrected cause above); the preference
+reflects the track record, not a failure of mdns-sd.
 
 Hardware record (live test, Beosound Level, 2026-12-01): a session run with the
 library advertisement (`Session::run_with_source`, 10 s of silence, build before
@@ -470,7 +495,14 @@ returns an `MdnsAdvertisement` guard whose drop calls `shutdown()` since
 2026-12-01 (`crates/beo-mozart/src/mdns.rs`). The `avahi-publish-service` path
 withdraws when the publisher is terminated with SIGTERM; back-to-back runs on
 that path succeeded in earlier tests, which is a correlation and not a test of
-the speaker's cache.
+the speaker's cache. On Linux the library starts its publishers with
+`PR_SET_PDEATHSIG`, so the kernel sends them SIGTERM when the advertising program
+ends, also after `kill -KILL` (code-derived). Local test (2026-12-04, development
+host with avahi-daemon 0.8, no speaker involved): after `kill -TERM` and after
+`kill -KILL` of a small program that advertised through
+`advertise_services_with` with `MdnsBackend::Auto`, no publisher of that program
+was left and `avahi-browse` no longer listed its `_bangolufsen._tcp` instance.
+The mdns-sd backend cannot send goodbyes when the process is killed.
 
 Hardware record (live test, Beosound Level, 2026-12-01): without the withdrawal,
 the library path failed on later runs. On the build without withdrawal, two

@@ -1,6 +1,6 @@
 [package]
 name = "beo-mozart"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Rust library for the Bang & Olufsen Mozart platform's Beolink Multiroom audio streaming protocol"
@@ -23,6 +23,9 @@ liblc3-sys = { path = "../liblc3-sys", optional = true }
 tokio = { workspace = true, optional = true }
 pcap = { version = "2.4", optional = true }
 etherparse = { version = "0.20", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 proptest = { workspace = true }

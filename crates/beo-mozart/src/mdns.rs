@@ -1,10 +1,28 @@
 //! mDNS service advertisement and JID generation.
 //!
-//! This module uses `mdns-sd` to advertise the two DNS-SD services the library
-//! announces on the local network (code-derived):
+//! This module advertises the two DNS-SD services the library announces on
+//! the local network (code-derived):
 //!
 //! - `_beocore._tcp` on port 5222 — the XMPP control plane
 //! - `_bangolufsen._tcp` on port 80 — the REST API surface
+//!
+//! ## Backends
+//!
+//! Two backends publish them, chosen at runtime by [`MdnsBackend`] in
+//! [`advertise_services_with`] (code-derived):
+//!
+//! - **avahi**: two `avahi-publish-service` child processes register the
+//!   services with the host's avahi-daemon. [`MdnsBackend::Auto`] picks it
+//!   when `avahi-publish-service` is on `PATH` and avahi-daemon's socket
+//!   accepts a connection, and falls back to mdns-sd when it does not or when
+//!   the publishers exit right after their start.
+//! - **mdns-sd**: the in-process responder of the `mdns-sd` crate, on every
+//!   platform. [`advertise_services`] always uses it.
+//!
+//! The library installs no signal handler. Dropping the [`MdnsAdvertisement`]
+//! withdraws the services with either backend; a program that wants an
+//! orderly end on SIGINT or SIGTERM handles the signal itself and lets the
+//! guard drop (see [`MdnsAdvertisement`] for what happens when it does not).
 //!
 //! In a live test (2026-12-01) a Beosound Level connected to port 5222 63 ms
 //! after the library's first announcement of the `_beocore._tcp` service
@@ -29,10 +47,12 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::xmpp::VER;
 use crate::BeoMozartError;
+
+mod avahi;
 
 /// How long dropping an [`MdnsAdvertisement`] waits for the daemon to finish
 /// sending its goodbye packets.
@@ -117,46 +137,145 @@ pub fn build_bangolufsen_txt_records(jid: &str, name: &str) -> Vec<(String, Stri
     ]
 }
 
+// ── Backend selection ─────────────────────────────────────────────────────
+
+/// Which mDNS backend [`advertise_services_with`] uses.
+///
+/// The enum is `#[non_exhaustive]`: a `match` on it outside this crate needs a
+/// wildcard arm, so later versions can add backends without a breaking
+/// release. The default is [`MdnsBackend::Auto`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum MdnsBackend {
+    /// avahi-daemon when it is usable, mdns-sd otherwise (the default).
+    ///
+    /// Uses `avahi-publish-service` when the program is on `PATH` and
+    /// avahi-daemon's socket (`/run/avahi-daemon/socket` or
+    /// `/var/run/avahi-daemon/socket`) accepts a connection within 500 ms.
+    /// Falls back to mdns-sd when either check fails, when the publishers exit
+    /// within 300 ms of their start, or when the JID or name is empty or starts
+    /// with `-`. Off unix both checks fail, so it always uses mdns-sd.
+    #[default]
+    Auto,
+    /// `avahi-publish-service` through avahi-daemon, without a fallback.
+    ///
+    /// Needs only the program on `PATH`; the socket is not checked. When the
+    /// program is missing, the publishers exit within 300 ms or an argument is
+    /// not usable, [`advertise_services_with`] returns an error.
+    Avahi,
+    /// The in-process `mdns-sd` responder, as [`advertise_services`] uses it.
+    /// Never touches avahi.
+    MdnsSd,
+}
+
+/// The outcome of [`select_backend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    /// Start the avahi publishers; on failure use mdns-sd if `fallback`.
+    Avahi { fallback: bool },
+    /// Use mdns-sd.
+    MdnsSd,
+    /// The requested backend cannot be used, for the given reason.
+    Unavailable(&'static str),
+}
+
+/// The selection rule of [`MdnsBackend`], given what [`avahi::probe`] found.
+fn select_backend(requested: MdnsBackend, probe: avahi::AvahiProbe) -> Selection {
+    match requested {
+        MdnsBackend::Auto if probe.publisher_on_path && probe.daemon_reachable => {
+            Selection::Avahi { fallback: true }
+        }
+        MdnsBackend::Auto => Selection::MdnsSd,
+        MdnsBackend::Avahi if probe.publisher_on_path => Selection::Avahi { fallback: false },
+        MdnsBackend::Avahi => Selection::Unavailable("avahi-publish-service is not on PATH"),
+        MdnsBackend::MdnsSd => Selection::MdnsSd,
+    }
+}
+
 // ── mDNS service advertisement ────────────────────────────────────────────
 
 /// A live mDNS advertisement of the `_beocore._tcp` and `_bangolufsen._tcp`
-/// services, returned by [`advertise_services`].
+/// services, returned by [`advertise_services_with`] and
+/// [`advertise_services`]. [`MdnsAdvertisement::backend`] tells which backend
+/// publishes them.
 ///
-/// **Dropping it withdraws the advertisement.** The `mdns-sd` daemon does not
-/// do that on its own: a [`ServiceDaemon`] has no `Drop` implementation, its
-/// thread keeps announcing after the last handle is gone, and no goodbye
-/// record (TTL 0) is sent unless `ServiceDaemon::shutdown` is called
-/// (verified for `mdns-sd` 0.20.0 on the loopback interface). Without a
-/// goodbye the `_beocore._tcp` instance of this run, whose name is the
-/// per-run JID, stays in the speakers' mDNS caches for the PTR/TXT record TTL
-/// of 4500 s (75 min) and a speaker keeps trying to connect to it. This guard
-/// calls `shutdown`, which sends the goodbyes for every registered service on
-/// every interface and then stops the daemon thread.
+/// **Dropping it withdraws the advertisement**, with either backend:
 ///
-/// The drop blocks for at most one second while the daemon sends the
-/// goodbyes, so the packets are on the wire even when the process exits right
-/// afterwards. A process that is killed (SIGKILL, abort) cannot withdraw its
-/// advertisement; the records then age out of the speaker caches.
+/// - **avahi**: each `avahi-publish-service` child gets SIGTERM, so it
+///   withdraws its entry from avahi-daemon; after up to 500 ms whatever is
+///   left is killed, and every child is reaped. The drop blocks for about
+///   0.6 s at most.
+/// - **mdns-sd**: the `mdns-sd` daemon does not withdraw on its own: a
+///   [`ServiceDaemon`] has no `Drop` implementation, its thread keeps
+///   announcing after the last handle is gone, and no goodbye record (TTL 0)
+///   is sent unless `ServiceDaemon::shutdown` is called (verified for
+///   `mdns-sd` 0.20.0 on the loopback interface). This guard calls
+///   `shutdown`, which sends the goodbyes for every registered service on
+///   every interface and then stops the daemon thread. The drop blocks for at
+///   most one second while the daemon sends the goodbyes, so the packets are
+///   on the wire even when the process exits right afterwards.
+///
+/// Without a withdrawal the `_beocore._tcp` instance of this run, whose name
+/// is the per-run JID, stays in the speakers' mDNS caches for the PTR/TXT
+/// record TTL of 4500 s (75 min) and a speaker keeps trying to connect to it.
+///
+/// **When the process is killed** and no destructor runs (SIGKILL, abort, a
+/// signal without a handler): on Linux the kernel sends SIGTERM to the avahi
+/// publishers when the thread that owns them ends (`PR_SET_PDEATHSIG`), so
+/// they still withdraw; on other platforms they keep running. The mdns-sd
+/// backend cannot send goodbyes then, and its records age out of the speaker
+/// caches. The library installs no signal handler: a program that wants an
+/// orderly end handles SIGINT and SIGTERM itself and lets this guard drop.
+///
+/// The type is `Send` and `Sync`.
 pub struct MdnsAdvertisement {
-    daemon: ServiceDaemon,
+    inner: Advertiser,
+}
+
+/// The backend that keeps an [`MdnsAdvertisement`] alive.
+enum Advertiser {
+    MdnsSd(ServiceDaemon),
+    Avahi(avahi::AvahiPublishers),
 }
 
 impl MdnsAdvertisement {
     /// Wrap a daemon that already has its services registered.
     fn from_daemon(daemon: ServiceDaemon) -> Self {
-        Self { daemon }
+        Self {
+            inner: Advertiser::MdnsSd(daemon),
+        }
+    }
+
+    /// The backend that publishes the services: [`MdnsBackend::Avahi`] or
+    /// [`MdnsBackend::MdnsSd`], never [`MdnsBackend::Auto`].
+    pub fn backend(&self) -> MdnsBackend {
+        match self.inner {
+            Advertiser::MdnsSd(_) => MdnsBackend::MdnsSd,
+            Advertiser::Avahi(_) => MdnsBackend::Avahi,
+        }
     }
 }
 
 impl std::fmt::Debug for MdnsAdvertisement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MdnsAdvertisement").finish_non_exhaustive()
+        let mut d = f.debug_struct("MdnsAdvertisement");
+        d.field("backend", &self.backend());
+        if let Advertiser::Avahi(publishers) = &self.inner {
+            d.field("publisher_pids", &publishers.pids());
+        }
+        d.finish_non_exhaustive()
     }
 }
 
 impl Drop for MdnsAdvertisement {
     fn drop(&mut self) {
-        match self.daemon.shutdown() {
+        let daemon = match &self.inner {
+            Advertiser::MdnsSd(daemon) => daemon,
+            // The publishers are withdrawn by their own drop, right after this
+            // body runs.
+            Advertiser::Avahi(_) => return,
+        };
+        match daemon.shutdown() {
             Ok(status) => {
                 // The daemon sends the goodbyes while it handles the exit
                 // command and answers afterwards, so waiting for the answer is
@@ -183,6 +302,9 @@ impl Drop for MdnsAdvertisement {
 
 /// Advertise `_beocore._tcp` and `_bangolufsen._tcp` services on the local network.
 ///
+/// This function always uses the in-process mdns-sd responder;
+/// [`advertise_services_with`] selects the backend at runtime.
+///
 /// Creates a [`ServiceDaemon`] and registers both services. The advertisement
 /// stays up as long as the returned [`MdnsAdvertisement`] is alive; dropping
 /// it sends goodbye records for both services and stops the daemon.
@@ -206,19 +328,125 @@ pub fn advertise_services(
     our_jid: &str,
     our_name: &str,
 ) -> Result<MdnsAdvertisement, BeoMozartError> {
+    advertise_with_mdns_sd(our_jid, our_name)
+}
+
+/// The mdns-sd registration shared by [`advertise_services`] and
+/// [`advertise_services_with`].
+fn advertise_with_mdns_sd(
+    our_jid: &str,
+    our_name: &str,
+) -> Result<MdnsAdvertisement, BeoMozartError> {
     let daemon = ServiceDaemon::new().map_err(|e| BeoMozartError::Mdns(e.to_string()))?;
     // From here on the guard owns the daemon, so a failed `register` below
-    // still shuts the daemon down instead of leaking its thread.
-    let advertisement = MdnsAdvertisement::from_daemon(daemon);
+    // still shuts the daemon down instead of leaking its thread. (The handle
+    // used for `register` is a clone; a `ServiceDaemon` has no `Drop`.)
+    let advertisement = MdnsAdvertisement::from_daemon(daemon.clone());
 
     for info in build_service_infos(our_jid, our_name)? {
-        advertisement
-            .daemon
+        daemon
             .register(info)
             .map_err(|e| BeoMozartError::Mdns(e.to_string()))?;
     }
 
     Ok(advertisement)
+}
+
+/// Advertise `_beocore._tcp` and `_bangolufsen._tcp` with the backend chosen
+/// by `backend` (see [`MdnsBackend`] for the rule).
+///
+/// For [`MdnsBackend::Auto`] and [`MdnsBackend::Avahi`] the call first
+/// terminates left-over publishers of an ended program
+/// ([`sweep_stale_publishers`]), then checks the avahi path. The chosen
+/// backend is logged at info (`mDNS: using avahi-publish-service` or
+/// `mDNS: using mdns-sd library`); a failed avahi start that falls back is
+/// logged at warn.
+///
+/// The call blocks for up to about one second (the probe plus the 300 ms the
+/// publishers must survive), so async code calls it from a blocking context,
+/// for example `tokio::task::spawn_blocking`.
+///
+/// The two backends publish the same TXT keys with two differences:
+///
+/// - avahi: the `_bangolufsen._tcp` instance is `<our_name>-<run_id>` (run id
+///   = unix seconds modulo 100 000 000) and its TXT record has no `jid` key;
+///   the host name is the one avahi-daemon announces.
+/// - mdns-sd: the `_bangolufsen._tcp` instance is `<slug>-mdns` and its TXT
+///   record ends with a `jid` key; the host name is `<slug>.local.` (`slug` =
+///   `our_name` lower-cased, spaces replaced by hyphens).
+///
+/// The `_beocore._tcp` instance is `our_jid` with both.
+///
+/// # Errors
+///
+/// Returns [`BeoMozartError::Mdns`] when the mdns-sd daemon cannot be created
+/// or a registration fails, and, for [`MdnsBackend::Avahi`] only, when
+/// `avahi-publish-service` is not on `PATH`, `our_jid` or `our_name` is empty
+/// or starts with `-`, or the publishers do not start or exit within 300 ms.
+pub fn advertise_services_with(
+    our_jid: &str,
+    our_name: &str,
+    backend: MdnsBackend,
+) -> Result<MdnsAdvertisement, BeoMozartError> {
+    if backend != MdnsBackend::MdnsSd {
+        avahi::sweep(our_name);
+        let probe = avahi::probe();
+        match select_backend(backend, probe) {
+            Selection::Avahi { fallback } => match start_avahi(our_jid, our_name) {
+                Ok(publishers) => {
+                    info!("mDNS: using avahi-publish-service");
+                    return Ok(MdnsAdvertisement {
+                        inner: Advertiser::Avahi(publishers),
+                    });
+                }
+                Err(e) if fallback => {
+                    warn!(error = %e, "mDNS: avahi-publish-service failed, falling back to mdns-sd");
+                }
+                Err(e) => return Err(BeoMozartError::Mdns(e)),
+            },
+            Selection::MdnsSd => {
+                if probe.publisher_on_path && !probe.daemon_reachable {
+                    info!("mDNS: avahi-daemon not reachable, not using avahi-publish-service");
+                }
+            }
+            Selection::Unavailable(reason) => return Err(BeoMozartError::Mdns(reason.to_string())),
+        }
+    }
+
+    info!("mDNS: using mdns-sd library");
+    advertise_with_mdns_sd(our_jid, our_name)
+}
+
+/// Check the arguments and start the two avahi publishers.
+fn start_avahi(our_jid: &str, our_name: &str) -> Result<avahi::AvahiPublishers, String> {
+    avahi::check_publisher_arg(our_jid).map_err(|e| format!("JID: {e}"))?;
+    avahi::check_publisher_arg(our_name).map_err(|e| format!("name: {e}"))?;
+    avahi::AvahiPublishers::start(
+        avahi::avahi_publish_commands(our_jid, our_name),
+        avahi::SETTLE,
+    )
+}
+
+/// Terminate this user's `avahi-publish-service` processes for `our_name`
+/// that an ended program left behind. Returns the number of processes sent
+/// SIGTERM; always 0 off Linux (it reads `/proc`).
+///
+/// [`advertise_services_with`] calls it for [`MdnsBackend::Auto`] and
+/// [`MdnsBackend::Avahi`]. A process qualifies only when all of these hold:
+///
+/// - it belongs to the same real uid and runs `avahi-publish-service`;
+/// - it publishes one of the two instances the avahi backend uses: a
+///   `_beocore._tcp` instance whose name starts with `9999.0000001.`, or the
+///   `_bangolufsen._tcp` instance `<our_name>-<digits>`;
+/// - when its environment holds `BEO_MOZART_AVAHI_OWNER=<pid>` (set by this
+///   library): its parent is not that pid, so its owner has ended. The
+///   publishers of a running program are never touched;
+/// - when the variable is absent (publishers of beo-stream before 0.2.1): its
+///   parent is not a running `beo-stream`.
+///
+/// A process whose environment cannot be read is never terminated.
+pub fn sweep_stale_publishers(our_name: &str) -> usize {
+    avahi::sweep(our_name)
 }
 
 /// Build the two [`ServiceInfo`] entries registered by [`advertise_services`]:
@@ -468,6 +696,58 @@ mod tests {
             infos[0].get_fullname()
         );
         assert!(infos[1].get_fullname().starts_with("test-name-mdns"));
+    }
+
+    // ── Backend selection tests ──────────────────────────────────────────
+
+    #[test]
+    fn test_select_backend_table() {
+        use MdnsBackend::{Auto, Avahi, MdnsSd};
+        let probe = |publisher_on_path, daemon_reachable| avahi::AvahiProbe {
+            publisher_on_path,
+            daemon_reachable,
+        };
+        let cases = [
+            (Auto, (true, true), Selection::Avahi { fallback: true }),
+            (Auto, (true, false), Selection::MdnsSd),
+            (Auto, (false, true), Selection::MdnsSd),
+            (Auto, (false, false), Selection::MdnsSd),
+            (Avahi, (true, true), Selection::Avahi { fallback: false }),
+            (Avahi, (true, false), Selection::Avahi { fallback: false }),
+            (MdnsSd, (true, true), Selection::MdnsSd),
+            (MdnsSd, (true, false), Selection::MdnsSd),
+            (MdnsSd, (false, true), Selection::MdnsSd),
+            (MdnsSd, (false, false), Selection::MdnsSd),
+        ];
+        for (requested, (on_path, reachable), want) in cases {
+            assert_eq!(
+                select_backend(requested, probe(on_path, reachable)),
+                want,
+                "{requested:?} with publisher_on_path={on_path} daemon_reachable={reachable}"
+            );
+        }
+        for reachable in [true, false] {
+            match select_backend(Avahi, probe(false, reachable)) {
+                Selection::Unavailable(reason) => assert!(reason.contains("PATH"), "{reason}"),
+                other => panic!("Avahi without the program on PATH gave {other:?}"),
+            }
+        }
+        assert_eq!(MdnsBackend::default(), Auto);
+    }
+
+    /// Losing an auto trait would be a breaking change for callers that move
+    /// the guard into a task or share it.
+    #[test]
+    fn test_mdns_advertisement_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<MdnsAdvertisement>();
+    }
+
+    #[test]
+    fn test_advertisement_reports_its_backend() {
+        let advertisement = MdnsAdvertisement::from_daemon(ServiceDaemon::new().unwrap());
+        assert_eq!(advertisement.backend(), MdnsBackend::MdnsSd);
+        assert!(format!("{advertisement:?}").contains("MdnsSd"));
     }
 
     // ── MdnsAdvertisement withdrawal tests ────────────────────────────────
