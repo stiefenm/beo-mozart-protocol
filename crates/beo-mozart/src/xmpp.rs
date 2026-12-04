@@ -1,8 +1,10 @@
 //! XMPP/Beocore session stanza builders.
 //!
-//! This module provides pure string-building functions for every XMPP stanza
-//! required by the Beolink Multiroom session establishment protocol. All
-//! `build_*` functions are synchronous and have no I/O dependency.
+//! This module provides pure string-building functions for the XMPP stanzas
+//! the library sends during Beolink Multiroom session establishment
+//! (code-derived). Which of these stanzas a speaker needs is not established
+//! for every one of them; see the Open Questions of `docs/session-flow.md`.
+//! All `build_*` functions are synchronous and have no I/O dependency.
 //!
 //! The async `start_xmpp_session` function (behind the `tokio` feature) manages
 //! the two TCP connections to port 5222, the IQ dispatch state machine, and
@@ -28,7 +30,7 @@
 //! - `speaker_jid` and `our_jid` passed to the session entry points
 //!   (`start_xmpp_session`, `run_xmpp_session`): validated via [`validate_jid`] before any
 //!   connection is opened
-//! - `iq_id`: validated via [`validate_xml_attr`] in the IQ dispatch loop
+//! - `iq_id`: validated via `validate_xml_attr` in the IQ dispatch loop
 //! - `receiverAddress`: validated as a parseable IP address
 
 use crate::BeoMozartError;
@@ -43,16 +45,29 @@ pub const OUR_SSRC: u32 = 0x4D4F5A52;
 /// Our display name for XMPP disco#info identity.
 pub const OUR_NAME: &str = "beo-mozart";
 
-/// Capability verification hash for mDNS `_beocore._tcp` TXT record (`ver` key).
+/// Value the library advertises in the `ver` TXT key of its `_beocore._tcp`
+/// mDNS record (code-derived). It is used for that TXT key only (by the `mdns`
+/// module and by the avahi publisher of the `beo-stream` tool) and is not part
+/// of any disco#info answer.
 ///
-/// XEP-0115 format SHA-1 base64 hash of the Beocore feature set.
-/// Observed verbatim in mDNS announcements from Beosound Level and Emerge.
+/// The source this constant was taken from records it as seen verbatim in
+/// announcements of a Beosound Level and a Beosound Emerge
+/// (`docs/session-flow.md` and `docs/mdns-services.md` quote that record). The
+/// reference capture holds no `_beocore._tcp` record, so the observation is not
+/// traced to a capture.
+///
+/// The value is not the XEP-0115 hash of the library's own disco#info answer:
+/// the identity `client/product//beo-mozart` plus the seven [`DISCO_FEATURES`]
+/// give `uBV0RIiOlzY2vA6vrmImE1/A1bY=` (recomputed 2026-12-02,
+/// `docs/mdns-services.md`, section "ver Hash Computation (XEP-0115)"). Whether
+/// a speaker checks the value is untested. The advertised value is unchanged.
 pub const VER: &str = "dSsQBJenapvOryzvtU90IM7SI+o=";
 
-/// Beocore disco#info feature list — all 7 features required for a valid peer.
+/// The seven Beocore features the library lists in its disco#info answer
+/// (code-derived).
 ///
-/// The speaker checks these features to determine whether to continue the
-/// bidirectional handshake. Missing any feature causes silent session failure.
+/// Whether a speaker checks these features, or ends the handshake when one is
+/// missing, is untested; see the Open Questions of `docs/session-flow.md`.
 pub const DISCO_FEATURES: &[&str] = &[
     "beocore.player.1",
     "beocore.notifications.1",
@@ -115,17 +130,24 @@ fn validate_xml_attr(value: &str, attr_name: &str) -> Result<(), BeoMozartError>
 
 /// Build the XMPP stream opening tag.
 ///
-/// Exact attribute order required by the Beocore XMPP handshake:
-/// `xmlns`, `version`, `xmlns:stream`, `from`, `to`.
+/// Attribute order emitted by the library: `xmlns`, `version`, `xmlns:stream`,
+/// `from`, `to`.
 ///
-/// # Critical constraints
+/// # What the library emits
 ///
-/// - **No XML declaration** (`<?xml ...?>`): B&O speakers reject it.
-/// - **No `<stream:features>`**: speakers send features after stream:stream.
-/// - **No `id` attribute**: including `id=` in the opening tag causes speakers
-///   to close the connection.
-/// - Attribute order is **not required by the XML spec** but is required by
-///   B&O's non-standards-compliant XML parser.
+/// All of the following is code-derived (`docs/session-flow.md` section 3.2):
+///
+/// - No XML declaration (`<?xml ...?>`).
+/// - No `<stream:features>` element.
+/// - No `id` attribute.
+/// - The fixed attribute order above (the XML specification does not require
+///   an order).
+///
+/// Speakers proceeded with the handshake after this header in live sessions
+/// (2026-12-01). What a speaker does with a deviating header (an XML
+/// declaration, an `id` attribute, another attribute order) is untested; no
+/// retained capture or dated test shows it. See the Open Questions of
+/// `docs/session-flow.md`.
 ///
 /// # Panics
 ///
@@ -140,13 +162,15 @@ pub fn build_stream_stream(from_jid: &str, to_jid: &str) -> String {
     )
 }
 
-/// Build a disco#info response IQ stanza with all 7 Beocore features.
+/// Build a disco#info response IQ stanza with the seven Beocore features.
 ///
 /// Returns an `<iq type="result">` containing a `<query>` element with the
-/// client identity and all 7 [`DISCO_FEATURES`] feature elements.
+/// client identity and the seven [`DISCO_FEATURES`] feature elements
+/// (code-derived).
 ///
-/// The speaker expects all 7 features to be present. Missing features cause
-/// the bidirectional handshake to fail silently.
+/// Whether a speaker checks the feature list, or ends the handshake when a
+/// feature is missing, is untested; see the Open Questions of
+/// `docs/session-flow.md`.
 pub fn build_disco_info_result(query_id: &str, from_jid: &str, to_jid: &str) -> String {
     debug_assert!(validate_jid(from_jid).is_ok(), "from_jid is not XML-safe");
     debug_assert!(validate_jid(to_jid).is_ok(), "to_jid is not XML-safe");
@@ -161,21 +185,24 @@ pub fn build_disco_info_result(query_id: &str, from_jid: &str, to_jid: &str) -> 
     )
 }
 
-/// Build the FullStatus message stanza sent in response to `_notification-subscribe`.
+/// Build the FullStatus `<message>` stanza the library sends when it receives
+/// a `<message>` stanza containing a `_notification` element (a notification
+/// probe). The answer to an IQ `_notification-subscribe` is
+/// [`build_notification_subscribe_result`].
 ///
-/// This is the most critical stanza in the handshake. It must contain all 4
-/// required status items:
+/// The stanza carries four `NOTIFICATION` items (code-derived):
 /// - `SOURCE` — with `<inUse>1</inUse>`, `<linkable>1</linkable>`,
-///   `<state>play</state>`, and the full `_capabilities` block including
-///   `audioTransport` version 2 and `codecSupport` for LC3plus.
+///   `<state>play</state>`, and a `_capabilities` block including
+///   `audioTransport` version 2 and `codecSupport` for LC3plus and LPCM24.
 /// - `PROGRESS_INFORMATION` — state=play.
 /// - `VOLUME` — level, muted=false, range.
 /// - `SOFTWARE_UPDATE_STATE` — state=idle.
 ///
-/// **Omitting any single item causes the speaker to never send session-request.**
-///
-/// The response wraps the `_notification-subscribe` element inside a
-/// `<message>` stanza (not an IQ).
+/// The native FullStatus in the reference capture (frames 188-190,
+/// `docs/session-flow.md` section 6.2) also holds a `NOW_PLAYING_NET_RADIO`
+/// item for its radio source and no `audioTransport` element. Whether a speaker
+/// needs each item or element before it sends `session-request` is untested;
+/// see the Open Questions of `docs/session-flow.md`.
 pub fn build_full_status(from_jid: &str, to_jid: &str) -> String {
     debug_assert!(validate_jid(from_jid).is_ok(), "from_jid is not XML-safe");
     debug_assert!(validate_jid(to_jid).is_ok(), "to_jid is not XML-safe");
@@ -195,8 +222,9 @@ pub fn build_full_status(from_jid: &str, to_jid: &str) -> String {
 
 /// Build a presence stanza for XMPP unsubscribe.
 ///
-/// Sent during the bidirectional handshake to clear any prior subscription
-/// state. The speaker expects this before it sends `_notification-subscribe`.
+/// Nothing in the library calls this builder outside its unit tests; the
+/// current session flow does not send the presence stanza. The reverse
+/// handshake sends [`build_unsubscribe_set`] instead.
 pub fn build_unsubscribe(from_jid: &str, to_jid: &str) -> String {
     debug_assert!(validate_jid(from_jid).is_ok(), "from_jid is not XML-safe");
     debug_assert!(validate_jid(to_jid).is_ok(), "to_jid is not XML-safe");
@@ -208,9 +236,10 @@ pub fn build_unsubscribe(from_jid: &str, to_jid: &str) -> String {
 
 /// Build a negotiation-request IQ stanza.
 ///
-/// Sent during the bidirectional handshake to query the speaker's streaming
-/// capabilities. The request includes codec preferences (LC3plus and LPCM24)
-/// and SPTP support.
+/// The request lists codec preferences (LC3plus and LPCM24), SPTP support, our
+/// IP address and SSRC. Nothing in the library calls this builder outside its
+/// unit tests; the reverse handshake sends [`build_negotiation_request_query`]
+/// instead, which carries no `ip` or `ssrc` element.
 pub fn build_negotiation_request(from_jid: &str, to_jid: &str, our_ip: &str, ssrc: u32) -> String {
     debug_assert!(validate_jid(from_jid).is_ok(), "from_jid is not XML-safe");
     debug_assert!(validate_jid(to_jid).is_ok(), "to_jid is not XML-safe");
@@ -222,16 +251,15 @@ pub fn build_negotiation_request(from_jid: &str, to_jid: &str, our_ip: &str, ssr
 
 /// Build a negotiation-result IQ stanza in response to the speaker's `negotiation-request`.
 ///
-/// Sent during the bidirectional handshake when the speaker sends its own
-/// `negotiation-request` to query our streaming capabilities. This response
-/// tells the speaker:
-/// - Our RTP SSRC (`ssrc`) and listening port (30000)
-/// - Supported codec payloads: lpcm24 (PT=96) and lc3plus HR (PT=97) at 48 kHz
-/// - Our SPTP responder port (3195)
+/// The library answers the speaker's own `negotiation-request` with it
+/// (code-derived). The result carries:
+/// - Our RTP SSRC (`ssrc`) and port (30000)
+/// - Codec payloads: lpcm24 (PT=96) and lc3plus HR (PT=97) at 48 kHz
+/// - Our SPTP port (3195)
 ///
-/// Without this response the speaker does not know where to send audio and will
-/// never issue a `session-request`. This is the critical missing piece in the
-/// original handshake implementation.
+/// The reference capture holds no negotiation exchange. Whether a speaker needs
+/// this answer before it sends `session-request` is untested; see
+/// `docs/session-flow.md` section 8 and its Open Questions.
 ///
 /// The SSRC value is embedded as a decimal integer (e.g. `1297046098` for
 /// `OUR_SSRC = 0x4D4F5A52`).
@@ -341,8 +369,9 @@ pub fn extract_attr(xml: &str, attr_name: &str) -> Option<String> {
 }
 
 // ── Outgoing handshake builders ──────────────────────────────────────────
-// Real B&O peers send these queries to each other during initial connection.
-// Format verified against native B&O session capture (mb-vs-bcl.pcap).
+// The library sends these three queries in the reverse handshake (code-derived).
+// The shipped reference capture holds no such exchange: it starts after both
+// XMPP connections were already open.
 
 /// Build disco#info GET query (asks speaker for its capabilities).
 pub fn build_disco_info_query(iq_id: &str, to_jid: &str, from_jid: &str) -> String {
@@ -1265,9 +1294,11 @@ mod tokio_impl {
                 .map_err(BeoMozartError::Io)?;
             info!("ConnectRequest sent");
 
-            // Keep reading all IQs for the whole session. Speakers may send
-            // disco, negotiation, _notification-subscribe, AND session-request
-            // on this connection (observed on Beosound Level).
+            // Keep reading all IQs for the whole session. The 2026-12-01 live
+            // runs against a Beosound Level had the speaker's own disco#info,
+            // unsubscribe and negotiation-request on this connection (see the
+            // Open Questions of docs/session-flow.md); the library answers
+            // whatever arrives here.
             loop {
                 let n = tokio::select! {
                     r = stream.read(&mut buf) => match r {
@@ -2164,8 +2195,8 @@ mod tokio_impl {
 
 /// Generate an ISO-8601 UTC timestamp string for use in stanza `lastUsed` fields.
 ///
-/// The exact timestamp value is not protocol-critical but must be a valid
-/// timestamp string.
+/// The library fills `lastUsed` with the current time. What a speaker does with
+/// the value is untested.
 fn current_timestamp() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
@@ -2437,7 +2468,7 @@ mod tests {
 
     #[test]
     fn test_build_stream_stream_attribute_order() {
-        // Critical: xmlns must appear before version, which must appear before xmlns:stream
+        // The library emits xmlns before version, version before xmlns:stream (code-derived)
         let result = build_stream_stream("our@jid", "speaker@jid");
         let xmlns_pos = result.find(r#"xmlns="jabber:client""#).unwrap();
         let version_pos = result.find(r#"version="1.0""#).unwrap();
@@ -2522,7 +2553,7 @@ mod tests {
     fn test_ver_constant() {
         assert_eq!(
             VER, "dSsQBJenapvOryzvtU90IM7SI+o=",
-            "VER must equal the observed mDNS capability hash"
+            "VER must equal the constant recorded in the source (not traced to a capture)"
         );
     }
 

@@ -44,6 +44,33 @@ Four command-line tools for discovering, streaming to, and analyzing B&O Mozart 
 
 Pre-built binaries for Linux and macOS are available on [GitHub Releases](https://github.com/stiefenm/beo-mozart-protocol/releases).
 
+## Using the library
+
+The [`beo-mozart`](crates/beo-mozart) crate (version 0.1.0, Rust 1.88 or newer, not published on crates.io) implements the steps of [Building an Integration](#building-an-integration) below, and the `beo-stream` tool is built on it (code-derived). Depend on it as a git dependency pinned to the release tag:
+
+```toml
+[dependencies]
+beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.1.0", default-features = false, features = ["tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
+
+`default-features = false` skips the default `codec-lc3plus` feature, which compiles the C library liblc3 although no code in the crate calls it (code-derived). The `tokio` feature enables `Session` and the async `run_*` functions.
+
+| Module | Implements |
+|--------|------------|
+| `clock` | [SPTP Virtual Clock](docs/sptp-clock.md) (packed timestamps) |
+| `sptp` | [SPTP Virtual Clock](docs/sptp-clock.md) (Sync and Follow_Up builders, responder) |
+| `ptp_master` | [PTP Clock Sync](docs/ptp-clock.md) |
+| `xmpp` | [Session Flow](docs/session-flow.md) (stanza builders and session runner) |
+| `rtp_bede` | [RTP/BEDE Audio Transport](docs/rtp-bede.md) |
+| `mdns` | [mDNS Services](docs/mdns-services.md) |
+| `heartbeat` | [Heartbeat](docs/heartbeat.md) |
+| `session` | [Session Flow](docs/session-flow.md) (runs all of the above in order) |
+
+**The crate has no LC3plus encoder.** `Session::run_with_source` takes a closure that returns one pre-encoded 312-byte dual-mono LC3plus frame (two 156-byte halves, 10 ms of audio) per call; an empty `Vec` ends the stream (code-derived). The encoder `beo-stream` uses is `Lc3PlusEncoder` in the [`beo-tools`](crates/beo-tools/src/lib.rs) crate, and [`beo_stream.rs`](crates/beo-tools/src/bin/beo_stream.rs) is the reference flow for producing and sending frames.
+
+The long form, with the runnable session example and its evidence, is [book/src/library.md](book/src/library.md).
+
 ## Reading guide
 
 **Start here** if you want to understand how B&O Mozart speakers stream audio:
@@ -106,7 +133,7 @@ sequenceDiagram
 
 ### 1. REST Identity + mDNS Service Publishing
 
-First, resolve the speaker's JID via `GET /api/v1/beolink/self` — this also serves as an early reachability check (code-derived). Then advertise two mDNS services, as the library does: `_beocore._tcp` (port 5222) and `_bangolufsen._tcp` (port 80). The capture holds the `_bangolufsen._tcp` records of both speakers (SRV port 80) but no `_beocore._tcp` record. The library's `_beocore._tcp` record includes `jid`, `ver` and `renderDelayMs=0` (the library has no DAC pipeline of its own; code-derived). Whether a speaker needs each service or each key was not tested. mDNS is published before observing the PTP grandmaster; this is the order the code uses and it does no harm, but it is not required to make the speaker send PTP. In a live test on 2026-12-01 a Beosound Level (6476) alone on the LAN in network standby already sent PTP, both before and after our mDNS advertisement. The Beosound Emerge alone, other models and other firmware are untested (see [docs/session-flow.md](docs/session-flow.md#23-sptp-responder-port-3195)). See [docs/mdns-services.md](docs/mdns-services.md) for the TXT record fields.
+First, resolve the speaker's JID via `GET /api/v1/beolink/self` — this also serves as an early reachability check (code-derived). Then advertise two mDNS services, as the library does: `_beocore._tcp` (port 5222) and `_bangolufsen._tcp` (port 80). The capture holds the `_bangolufsen._tcp` records of both speakers (SRV port 80) but no `_beocore._tcp` record. The library's `_beocore._tcp` record includes `jid`, `ver` and `renderDelayMs=0` (the library has no DAC pipeline of its own; code-derived). Whether a speaker needs each service or each key was not tested. mDNS is published before observing the PTP grandmaster; this is the order the code uses and it does no harm, but it is not required to make the speaker send PTP. In a live test on 2026-12-01 a Beosound Level (6476) alone on the LAN in network standby already sent PTP, both before and after our mDNS advertisement. The Beosound Emerge alone, other models and other firmware are untested (see [docs/session-flow.md](docs/session-flow.md#25-sptp-responder-port-3195)). See [docs/mdns-services.md](docs/mdns-services.md) for the TXT record fields.
 
 ### 2. PTP Grandmaster Epoch + Takeover (ports 3319/3320)
 
@@ -116,7 +143,7 @@ Then send PTP Announce messages with Priority1=0 every 2 seconds, and Sync/Follo
 
 ### 3. XMPP Handshake (port 5222)
 
-The library starts its SPTP responder (port 3195) before this step (code-derived). Whether a speaker checks SPTP connectivity before it sends `session-request` is not shown: in a successful run on 2026-12-01 the Level sent its `session-request` 68 ms before its first SPTP Delay_Req (see [docs/session-flow.md](docs/session-flow.md#23-sptp-responder-port-3195)).
+The library starts its SPTP responder (port 3195) before this step (code-derived). Whether a speaker checks SPTP connectivity before it sends `session-request` is not shown: in a successful run on 2026-12-01 the Level sent its `session-request` 68 ms before its first SPTP Delay_Req (see [docs/session-flow.md](docs/session-flow.md#25-sptp-responder-port-3195)).
 
 When the speaker connects to leader:5222 and opens a stream, the library sends three stanzas as a burst on that same inbound connection (code-derived; the capture starts after the connections were open and holds no handshake):
 

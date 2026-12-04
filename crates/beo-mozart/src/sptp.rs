@@ -131,8 +131,9 @@ pub async fn run_sptp_responder(
 ///
 /// ## Logging
 ///
-/// Logs the first 3 requests and every 50th thereafter to avoid log spam
-/// at the typical 100 pkt/s speaker rate.
+/// Logs the first 3 requests and every 50th thereafter to avoid log spam.
+/// The listener sets the request rate and it varies; the reference capture
+/// holds 75 Delay_Req in 70.8 s (docs/sptp-clock.md).
 ///
 /// ## I/O errors
 ///

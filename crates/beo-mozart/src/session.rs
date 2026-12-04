@@ -1,7 +1,9 @@
 //! Session orchestrator coordinating all protocol modules.
 //!
 //! `Session` drives the full Beolink Multiroom session lifecycle in the
-//! hardware-verified order:
+//! order of `beo-stream` (the `beo-tools` binary), which completed sessions
+//! against a Beosound Level between 2026-11-29 and 2026-12-01 (README, "Tested
+//! devices"):
 //!
 //! 1. `AdvertiseMdns`: advertise the mDNS services (`mdns::advertise_services`)
 //! 2. `InitClock`: bind the PTP sockets and establish the epoch by observing
@@ -11,15 +13,18 @@
 //!    `ptp_master::DEFAULT_EPOCH_NS`)
 //! 3. `StartPtp`: run the PTP master clock (`ptp_master::run_ptp_master_on`)
 //! 4. `StartSptp`: run the SPTP responder (`sptp::bind_sptp_socket` plus
-//!    `sptp::run_sptp_responder_on`); it must be running before XMPP
+//!    `sptp::run_sptp_responder_on`); the library starts it before XMPP
+//!    (code-derived). Whether a speaker needs it running first is not shown: in
+//!    a successful run on 2026-12-01 the Level sent its `session-request` 68 ms
+//!    before its first SPTP Delay_Req (docs/session-flow.md, subsection "SPTP
+//!    Responder")
 //! 5. `StartXmpp`: run the XMPP session negotiation
 //!    (`xmpp::start_xmpp_session`)
-//! 6. `StartHeartbeat`: run the heartbeat keepalive (`heartbeat::run_heartbeat`)
+//! 6. `StartHeartbeat`: run the heartbeat (`heartbeat::run_heartbeat`)
 //! 7. `StartRtp`: run the RTP audio sender (`rtp_bede::run_rtp_sender`), fed by
 //!    `with_preroll` so `SessionConfig::preroll_secs` of silence goes first
 //!
-//! `beo-stream` in the `beo-tools` crate is the hardware-verified reference
-//! flow and `Session` mirrors its step order and APIs. Resolving the speaker's
+//! `Session` mirrors the step order and APIs of `beo-stream`. Resolving the speaker's
 //! JID over REST is left to the caller: pass it as
 //! `SessionConfig::speaker_jid`.
 //!
@@ -58,14 +63,20 @@ pub struct SessionConfig {
     pub epoch_ns: Option<u64>,
     /// Silence preroll duration in seconds before audio content starts.
     ///
-    /// Default: 3.0 s. The speaker needs SPTP convergence time before audio
-    /// plays back. 3 seconds is the minimum that works reliably (verified
-    /// from reference implementation captures). [`Session::run_with_source`]
-    /// sends this much dual-mono silence before the caller's audio.
+    /// Default: 3.0 s (code). Live tests on a Beosound Level on 2026-11-30 and
+    /// 2026-12-01 started cleanly with a 2 s or 3 s preroll, and without one the
+    /// first 1 to 1.5 s of the first stream after an idle gap was chopped
+    /// (docs/sptp-clock.md, "Convergence Behavior"). The native leader in the
+    /// reference capture sends no preroll. How short a preroll can be is not
+    /// established. [`Session::run_with_source`] sends this much dual-mono
+    /// silence before the caller's audio.
     pub preroll_secs: f64,
-    /// Render delay in milliseconds to add to the BEDE PTP timestamp.
+    /// Render delay in milliseconds for the BEDE PTP timestamp.
     ///
-    /// Default: 0. Overridden by the value negotiated in the XMPP session.
+    /// Default: 0. [`Session::run_with_source`] does not read this field: it
+    /// takes the render delay from the XMPP session result (clamped to 0 when
+    /// above 1000 ms), and the XMPP session code currently sets that result to 0
+    /// (README, "Prerequisites and Caveats").
     pub render_delay_ms: u32,
 }
 
@@ -111,8 +122,8 @@ impl SessionConfig {
 
 /// Protocol step sequence for a Beolink Multiroom session.
 ///
-/// Variants are ordered as the steps run (the hardware-verified `beo-stream`
-/// order): each step must complete before the next can begin. The
+/// Variants are ordered as the steps run (the `beo-stream` order): each step
+/// completes before the next begins in `Session`. The
 /// `#[repr(u8)]` ensures that `AdvertiseMdns < InitClock < ... < StartRtp`
 /// holds under integer comparison.
 ///
@@ -401,12 +412,13 @@ impl Session {
             ptp_master::run_ptp_master_on(ptp_sockets, speaker_ip_ptp, clock_ptp).await
         });
         background.0.push(ptp_task.abort_handle());
-        // Wait 2 s for BMCA propagation: the speakers must see us as master
-        // before they accept the XMPP session.
+        // Wait 2 s for BMCA propagation. This is the library's choice (code-derived):
+        // that a speaker must see us as master before it accepts the XMPP session
+        // is not shown.
         tokio::time::sleep(Duration::from_secs(2)).await;
         info!(step = ?SessionStep::StartPtp, "Session: PTP master running");
 
-        // ── Step 3: StartSptp (must be running BEFORE XMPP) ───────────────
+        // ── Step 3: StartSptp (the library starts it BEFORE XMPP) ──────────
         // Bind first so a conflict on UDP 3195 stops the run here.
         info!(step = ?SessionStep::StartSptp, "Session: spawning SPTP responder");
         let sptp_socket = sptp::bind_sptp_socket().await?;
@@ -609,7 +621,7 @@ mod tests {
     fn test_session_step_start_sptp_lt_start_xmpp() {
         assert!(
             SessionStep::StartSptp < SessionStep::StartXmpp,
-            "StartSptp must be < StartXmpp (SPTP must run before XMPP)"
+            "StartSptp must be < StartXmpp (the library's order)"
         );
     }
 

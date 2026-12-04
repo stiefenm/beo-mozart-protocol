@@ -1,27 +1,27 @@
-//! Heartbeat TCP keepalive for Beolink Multiroom sessions.
+//! Heartbeat TCP stream for Beolink Multiroom sessions.
 //!
-//! After a Beolink session is established (speaker sends `session-request`),
-//! the leader must maintain a TCP keepalive connection to the speaker.
-//! A single byte `0x0A` is sent every 5 seconds to signal session health.
+//! After the speaker's `session-request`, the library opens a TCP connection to
+//! speaker port 1234, sends one `0x0A` byte at once and then one every 5
+//! seconds. The reference capture shows the same traffic from the native leader
+//! (15 bytes, intervals of 4.98 to 5.02 s). What the speaker does with the
+//! heartbeat is not determined (docs/heartbeat.md, "Purpose"); live sessions
+//! also worked without it, so the library's heartbeat is not shown to be
+//! required.
 //!
 //! ## Connection
 //!
-//! Connect to `speaker_ip:1234`. The speaker accepts the connection without
-//! any protocol negotiation. Send one `0x0A` byte immediately, then one
-//! `0x0A` every 5 seconds.
+//! Connect to `speaker_ip:1234`. In the capture the listener accepts the
+//! connection and sends no data on it. Send one `0x0A` byte immediately, then
+//! one `0x0A` every 5 seconds.
 //!
-//! ## FIN behavior (critical)
+//! ## FIN behavior
 //!
-//! After receiving the initial `0x0A`, the speaker **sends a TCP FIN** to
-//! close its write direction. This is **normal** — it does not indicate an
-//! error or that the connection should be closed. The connection remains in a
-//! half-closed state (speaker write-closed, leader write-open) and continues
-//! to function for outgoing heartbeat writes.
-//!
-//! **Do NOT** read from the socket after the initial write. A `read()` call
-//! would return 0 (EOF from the speaker FIN) and incorrectly appear as a
-//! connection error. The implementation only drives writes and only exits on
-//! a **write error**.
+//! An undated development note in this source says the speaker sends a TCP FIN
+//! after the first byte and that this is normal (docs/heartbeat.md, "FIN
+//! Behavior", quotes it). The reference capture shows no FIN from the listener
+//! on the heartbeat connection. The library never reads from the socket after
+//! the initial write, so it does not see a FIN, and it stops only on a **write
+//! error** (code-derived).
 //!
 //! ## Lifecycle
 //!
@@ -63,10 +63,11 @@ mod tokio_impl {
     ///
     /// # FIN behavior
     ///
-    /// The speaker sends a TCP FIN after receiving the first byte. This is
-    /// **expected and normal**. The function does **not** read from the socket
-    /// at any point — reading would see EOF (from the FIN) and incorrectly
-    /// terminate the heartbeat. The function exits only on a **write error**.
+    /// An undated development note says the speaker sends a TCP FIN after the
+    /// first byte; the reference capture does not show this on the heartbeat
+    /// connection (docs/heartbeat.md, "FIN Behavior"). The function does **not**
+    /// read from the socket at any point, so it never sees a FIN, and it exits
+    /// only on a **write error** (code-derived).
     ///
     /// # Errors
     ///
@@ -89,9 +90,9 @@ mod tokio_impl {
         }
 
         // Loop: sleep, then write. Exit on write error only.
-        // NOTE: do NOT call read() — the speaker sends TCP FIN after the first
-        // byte, so any read() would return 0 (EOF) and falsely signal connection
-        // loss. We deliberately ignore the speaker's FIN and continue writing.
+        // NOTE: the library never calls read(). An undated development note says
+        // the speaker sends a TCP FIN after the first byte, which a read() would
+        // report as EOF; not reading means a FIN is not seen and writing continues.
         loop {
             tokio::time::sleep(HEARTBEAT_INTERVAL).await;
             if stream.write_all(&[HEARTBEAT_BYTE]).await.is_err() {

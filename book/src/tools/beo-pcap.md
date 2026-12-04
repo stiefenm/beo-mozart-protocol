@@ -173,9 +173,8 @@ The repository includes `captures/session-lifecycle.pcap`, an anonymized copy of
 
 ```sh
 beo-pcap stats captures/session-lifecycle.pcap
-beo-pcap decode captures/session-lifecycle.pcap > decode.txt
-grep SPTP decode.txt | head -20
+beo-pcap decode captures/session-lifecycle.pcap | grep SPTP | head -20
 beo-pcap decode captures/session-lifecycle.pcap --json | jq 'select(.protocol == "SPTP")'
 ```
 
-`decode` panics with "Broken pipe" when its output is piped into a command that exits early, such as `head` or `grep -q` (seen on 2026-12-02), so the example above writes the output to a file first. The same happens with `--json` and `head`.
+`decode` and `stats` stop without an error when the command reading their output exits early, such as `head` or `grep -q`.

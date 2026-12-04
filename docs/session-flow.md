@@ -246,7 +246,7 @@ avahi-publish-service \
 
 ---
 
-### 2.3 SPTP Responder (port 3195)
+### 2.5 SPTP Responder (port 3195)
 
 The library starts its SPTP responder before the XMPP handshake and after the PTP
 master (step order AdvertiseMdns, InitClock, StartPtp, StartSptp, StartXmpp,
@@ -282,7 +282,7 @@ speakers advertised 6.5.0.26 on 2026-11-30):** passive `tcpdump` of UDP to
 - **Open:** the Emerge (2738) alone, other models and other firmware versions
   are untested. Do not generalise beyond the Level.
 
-### 2.4 Speaker JID Resolution
+### 2.6 Speaker JID Resolution
 
 Before sending `ConnectRequest` (Section 5), the library needs the speaker's real
 JID, because the `to` attribute of the ConnectRequest carries it (capture, frame
@@ -296,7 +296,7 @@ GET http://{speaker_ip}/api/v1/beolink/self
 
 The `friendlyName` in the example is an illustrative value.
 
-### 2.5 mDNS Implementation Note
+### 2.7 mDNS Implementation Note
 
 `beo-stream` prefers `avahi-publish-service` on Linux and falls back to the mdns-sd
 library. A library-registered service works only if it carries addresses: an
@@ -1271,7 +1271,7 @@ effect later in the session (no run was longer than 10 s of audio).
 Open: the bare stream header and what a deviating header does (Section 3.2), an
 XML declaration in the header, the items and elements of the FullStatus
 (Section 6.2), a matching `sourceId` and `primary`, and an SPTP responder that is
-already running (Section 2.3). The development notes record failures for some of
+already running (Section 2.5). The development notes record failures for some of
 these, but no capture or dated test is retained.
 
 **Q: What does the negotiation exchange (Section 8) do?**
