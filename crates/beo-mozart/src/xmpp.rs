@@ -549,7 +549,19 @@ pub struct XmppSessionInfo {
     pub session_id: String,
     /// Negotiated codec name (e.g., `"lc3plus"`, `"lpcm24"`).
     pub codec: String,
-    /// Render delay in milliseconds from speaker's mDNS TXT record.
+    /// Render delay in milliseconds. Currently always `0`: the XMPP session code
+    /// sets it to 0 and reads no value from the speaker. Where the value should
+    /// come from and whether the leader should apply it are open
+    /// (docs/mdns-services.md `renderDelayMs`; docs/rtp-bede.md, Open Questions).
+    ///
+    /// Deprecated: the native leader in the reference capture adds no render delay
+    /// to the BEDE stamp; it stamps about 4 ms behind its own SPTP clock
+    /// (docs/rtp-bede.md, Render Delay Compensation). To shift playout time use a
+    /// lead instead (`SessionConfig::lead_ms`, `rtp_bede::run_rtp_sender_with_lead`,
+    /// `beo-stream --lead-ms`).
+    #[deprecated(
+        note = "always 0 and never read from the speaker; the native leader adds no render delay to the BEDE stamp; shift playout with a lead instead (SessionConfig::lead_ms, rtp_bede::run_rtp_sender_with_lead, beo-stream --lead-ms)"
+    )]
     pub render_delay_ms: u32,
 }
 
@@ -876,13 +888,15 @@ mod tokio_impl {
                 id_num.wrapping_add(2), peer_jid, our_jid,
                 id_num.wrapping_add(3), peer_jid, our_jid,
             ));
-            result = Some(IqResult::Session(XmppSessionInfo {
+            #[allow(deprecated)]
+            let info = XmppSessionInfo {
                 receiver_address: recv_addr,
                 receiver_port: recv_port,
                 session_id,
                 codec: "lc3plus".to_string(),
                 render_delay_ms: 0,
-            }));
+            };
+            result = Some(IqResult::Session(info));
         } else if iq_type == "set" || iq_type == "get" {
             // Generic ack for unknown IQs
             responses.push(format!(

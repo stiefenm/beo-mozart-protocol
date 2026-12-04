@@ -217,27 +217,39 @@ async fn scan(json: bool, timeout: u64) -> anyhow::Result<()> {
 
     let speakers: Vec<SpeakerInfo> = speakers.into_iter().map(SpeakerInfo::from).collect();
 
+    // Lock stdout only now: never held across an `.await`.
+    write_scan(&mut std::io::stdout().lock(), &speakers, json)
+}
+
+/// Write the scan result (JSON for `--json`, otherwise the human-readable list) to `out`.
+fn write_scan(
+    out: &mut impl std::io::Write,
+    speakers: &[SpeakerInfo],
+    json: bool,
+) -> anyhow::Result<()> {
     if json {
         // JSON to stdout — enables: beo-discover scan --json | jq .
-        println!("{}", serde_json::to_string_pretty(&speakers)?);
+        writeln!(out, "{}", serde_json::to_string_pretty(speakers)?)?;
+    } else if speakers.is_empty() {
+        writeln!(
+            out,
+            "No speakers found. Are your B&O devices on the same network?\n\
+             On Linux, discovery uses avahi-browse when avahi-daemon is running — \
+             install avahi-utils if `avahi-browse` is missing."
+        )?;
     } else {
-        if speakers.is_empty() {
-            println!(
-                "No speakers found. Are your B&O devices on the same network?\n\
-                 On Linux, discovery uses avahi-browse when avahi-daemon is running — \
-                 install avahi-utils if `avahi-browse` is missing."
-            );
-        } else {
-            println!("Found {} speaker(s):\n", speakers.len());
-            for s in &speakers {
-                println!("  {} ({})", s.hostname, s.ip);
-                println!("  JID: {}", s.jid);
-                println!("  Firmware: {}", s.firmware.as_deref().unwrap_or("unknown"));
-                println!();
-            }
+        writeln!(out, "Found {} speaker(s):\n", speakers.len())?;
+        for s in speakers {
+            writeln!(out, "  {} ({})", s.hostname, s.ip)?;
+            writeln!(out, "  JID: {}", s.jid)?;
+            writeln!(
+                out,
+                "  Firmware: {}",
+                s.firmware.as_deref().unwrap_or("unknown")
+            )?;
+            writeln!(out)?;
         }
     }
-
     Ok(())
 }
 
@@ -290,13 +302,21 @@ async fn info_cmd(ip: Option<String>, name: Option<String>, json: bool) -> anyho
         raw: if json { Some(resp) } else { None },
     };
 
-    if json {
-        println!("{}", serde_json::to_string_pretty(&detail)?);
-    } else {
-        println!("Speaker: {} ({})", friendly_name, speaker_ip);
-        println!("JID: {}", jid);
-    }
+    write_info(&mut std::io::stdout().lock(), &detail, json)
+}
 
+/// Write the info result (JSON for `--json`, otherwise two lines) to `out`.
+fn write_info(
+    out: &mut impl std::io::Write,
+    detail: &SpeakerDetail,
+    json: bool,
+) -> anyhow::Result<()> {
+    if json {
+        writeln!(out, "{}", serde_json::to_string_pretty(detail)?)?;
+    } else {
+        writeln!(out, "Speaker: {} ({})", detail.friendly_name, detail.ip)?;
+        writeln!(out, "JID: {}", detail.jid)?;
+    }
     Ok(())
 }
 
@@ -549,21 +569,46 @@ async fn probe_cmd(timeout: u64, interface: Option<Ipv4Addr>, json: bool) -> any
     .await
     .map_err(|e| anyhow::anyhow!("probe task failed: {e}"))??;
 
+    // A reader that closes the pipe early is not an error; the exit code below still applies.
+    beo_tools::quiet_on_broken_pipe(write_probe(
+        &mut std::io::stdout().lock(),
+        &outcome,
+        timeout,
+        json,
+    ))?;
+
+    if outcome.responders.is_empty() {
+        // clap uses exit code 2 for usage errors, so "no responder" is 3.
+        std::process::exit(3);
+    }
+    Ok(())
+}
+
+/// Write the probe result (JSON for `--json`, otherwise the report lines) to `out`.
+fn write_probe(
+    out: &mut impl std::io::Write,
+    outcome: &ProbeOutcome,
+    timeout: u64,
+    json: bool,
+) -> anyhow::Result<()> {
     if json {
         let report = ProbeReport {
             query: PROBE_QNAME,
             timeout_s: timeout,
             responders: &outcome.responders,
         };
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
     } else {
         let from = outcome
             .local_addr
             .map(|a| a.to_string())
             .unwrap_or_else(|| "?".to_string());
-        println!("Sent PTR query for {PROBE_QNAME} to {MDNS_TARGET} from {from}");
+        writeln!(
+            out,
+            "Sent PTR query for {PROBE_QNAME} to {MDNS_TARGET} from {from}"
+        )?;
         if outcome.responders.is_empty() {
-            println!("No responder within {timeout} s");
+            writeln!(out, "No responder within {timeout} s")?;
         } else {
             for r in &outcome.responders {
                 let inst = if r.instances.is_empty() {
@@ -571,14 +616,13 @@ async fn probe_cmd(timeout: u64, interface: Option<Ipv4Addr>, json: bool) -> any
                 } else {
                     r.instances.join(", ")
                 };
-                println!("  {}  answers: {}  instances: {}", r.ip, r.answers, inst);
+                writeln!(
+                    out,
+                    "  {}  answers: {}  instances: {}",
+                    r.ip, r.answers, inst
+                )?;
             }
         }
-    }
-
-    if outcome.responders.is_empty() {
-        // clap uses exit code 2 for usage errors, so "no responder" is 3.
-        std::process::exit(3);
     }
     Ok(())
 }
@@ -594,13 +638,17 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
-        Commands::Scan { json, timeout } => scan(json, timeout).await?,
-        Commands::Info { ip, name, json } => info_cmd(ip, name, json).await?,
+        Commands::Scan { json, timeout } => {
+            beo_tools::quiet_on_broken_pipe(scan(json, timeout).await)?
+        }
+        Commands::Info { ip, name, json } => {
+            beo_tools::quiet_on_broken_pipe(info_cmd(ip, name, json).await)?
+        }
         Commands::Probe {
             timeout,
             interface,
             json,
-        } => probe_cmd(timeout, interface, json).await?,
+        } => beo_tools::quiet_on_broken_pipe(probe_cmd(timeout, interface, json).await)?,
     }
     Ok(())
 }
@@ -610,6 +658,43 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writer that always fails as a closed pipe would.
+    struct ClosedPipe;
+
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
+    #[test]
+    fn output_quiet_on_closed_pipe() {
+        let speakers = vec![SpeakerInfo {
+            hostname: "beosound-level.local".to_string(),
+            ip: "192.168.1.10".to_string(),
+            jid: "6476.0000001.12345678@products.bang-olufsen.com".to_string(),
+            firmware: None,
+        }];
+        let raw = write_scan(&mut ClosedPipe, &speakers, false);
+        assert!(raw.is_err(), "a closed pipe must surface as an error");
+        assert!(
+            beo_tools::quiet_on_broken_pipe(raw).is_ok(),
+            "BrokenPipe must end the command quietly"
+        );
+
+        let mut buf: Vec<u8> = Vec::new();
+        write_scan(&mut buf, &speakers, false).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.starts_with("Found 1 speaker(s):\n\n  beosound-level.local (192.168.1.10)\n"),
+            "unexpected scan text: {text:?}"
+        );
+        assert!(text.contains("  Firmware: unknown\n"));
+    }
 
     #[test]
     fn test_speaker_info_json_has_required_fields() {

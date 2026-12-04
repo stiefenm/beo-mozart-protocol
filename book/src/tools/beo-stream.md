@@ -42,7 +42,7 @@ Each streaming session goes through these steps (shown in the stderr output):
 | Step 4/8 | Start PTP master — sends Announce + Sync/Follow\_Up to win BMCA |
 | Step 5/8 | Start SPTP responder — must be running before XMPP negotiation |
 | Step 6/8 | XMPP session negotiation — completes the bidirectional handshake |
-| Step 7/8 | Start heartbeat keepalive (TCP port 1234, every 5 s) |
+| Step 7/8 | Start TCP heartbeat (port 1234, every 5 s) |
 | Step 8/8 | Start RTP audio sender — silence preroll, then audio |
 
 The code advertises mDNS before it observes PTP. That order is not required to make a
@@ -148,24 +148,39 @@ An optional knob for streams that stutter over a weak or jittery WiFi link.
 ```sh
 beo-stream tone --ip 192.168.1.10 --lead-ms 100
 BEO_LEAD_MS=100 beo-stream play song_48k.wav --ip 192.168.1.10
+beo-stream tone --ip 192.168.1.10 --lead-ms -50
 ```
 
 **What it does.** Every packet is stamped to play `N` ms after the moment it is sent. The RTP
 timestamp and the BEDE playout value are both derived from one counter; the counter starts `N` ms
 ahead of the live clock, so the two shift together and stay `N` ms ahead. A speaker that honours the
 stamps then has `N` ms of extra slack for late or bursty arrival, at the price of `N` ms of added
-latency.
+latency. The stamp is the send time plus `N` ms: the counter starts at the clock plus `N` and
+advances 10 ms per packet (code-derived). With `0` the stamp is about the send time, which is what
+the native leader does (about 4 ms behind its own clock, no send-ahead; see
+[Render Delay Compensation](../protocols/rtp-bede.md#render-delay-compensation)).
+
+A negative `N` stamps every packet `|N|` ms before it is sent; the counter starts `|N|` ms behind
+the live clock and saturates at 0 (code-derived). It is meant for a multiroom sync group in which
+the B&O speaker plays later than the other players. The speaker plays at stamp + L, so the packet
+has L - `|N|` instead of L to arrive. L is not on the wire and was not measured; in the reference
+capture packets reached the capture up to about 251 ms after their stamp. A negative lead larger in
+magnitude than L makes packets arrive after their play time. The expected result is dropouts or
+silence; this is **untested**.
 
 **Defaults and limits.** `0` (off) is the default and is identical to the behaviour without the
-flag. The accepted range is 0–1000 ms. The `--lead-ms` flag wins over the `BEO_LEAD_MS` environment
-variable. An invalid or out-of-range value is an error, never silently ignored.
+flag. The accepted range is -1000 to 1000 ms. Both bounds are sanity limits, not measured ones.
+Negative values work as `--lead-ms -250`, `--lead-ms=-250` or `BEO_LEAD_MS=-250`. The `--lead-ms`
+flag wins over the `BEO_LEAD_MS` environment variable. An invalid or out-of-range value is an
+error, never silently ignored.
 
 **Why it exists.**
 
 - The native leader in `captures/session-lifecycle.pcap` stamps each packet with a BEDE playout value
   close to its own SPTP clock at the moment the packet appears in the capture (median about 6 ms
-  behind the clock, no send-ahead), so the default of 0 matches native behaviour. Method: see
-  "How the lead figures are measured" below.
+  behind the clock, no send-ahead), so the default of 0 matches native behaviour. With network delay
+  removed (minimum-delay envelope) the stamp is 4.1 to 4.6 ms behind the leader's SPTP readings,
+  constant over the session. Method: see "How the lead figures are measured" below.
 - In that same capture, packets were seen at the capture point well after their BEDE stamp (99th
   percentile about 108 ms, maximum about 255 ms, same method). The project's tester reported the
   original session as smooth when listening; that was not measured, and the capture holds no audio
@@ -201,6 +216,15 @@ median to +6.5 or +5.9 ms and the maximum to +254.9 or +254.4 ms. The figures ar
 the leader's own clock readings as seen at the capture point; where that capture point sat is not
 recorded.
 
+A second method removes the network delay. `python3 -I tools/bede_lead.py captures/session-lifecycle.pcap`
+takes, per 5 s window, the least-delayed RTP packet (largest stamp minus capture time) and the
+least-delayed Sync or Follow_Up reading (largest clock value minus capture time) and subtracts them;
+this cancels the network delay if RTP and SPTP share the same minimum path delay. It prints
+-4.56 ms against Sync and -4.14 ms against Follow_Up in the script's sign (stamp minus clock), that
+is +4.56 and +4.14 ms in this page's sign (clock minus stamp) as medians over the windows; 13 of
+15 windows lie within 4.47 to 4.63 ms against Sync, with no trend. The interpolation median above (+6.2 ms, clock minus stamp) is larger
+because it includes each packet's network delay.
+
 **What has been checked**
 
 - On the wire (packet capture against an Emerge, 2026-11-30, a build carrying the lead feature
@@ -208,6 +232,10 @@ recorded.
   has unit tests): with `--lead-ms 250` the BEDE playout value moved from −1.4 ms (lead 0) to
   +248.5 ms relative to the sender's own clock, the RTP-timestamp-to-BEDE relation was unchanged,
   the session established, and the speaker reported `playback: started` for the whole run.
+- On the wire with lead 0 (packet capture of `beo-stream` to a Beosound Level 6476, firmware
+  6.5.0.26, 2026-12-04, 3,560 packets, not published): the stamp is 0.75 ms behind the sender's own
+  SPTP replies (envelope method, clock minus stamp +0.75 ms), median 1.3 ms behind, with no drift.
+  This was a wire measurement only; it says nothing about the audible effect.
 
 **What has NOT been checked (open questions)**
 
@@ -215,16 +243,21 @@ recorded.
   remote underrun or dropout signal that could stand in for one (WebSocket port 9339, REST, and the
   XMPP `maxFeedbackInterval` field were all tested on an Emerge and showed nothing), so the effect has
   to be judged by ear.
-- The largest lead a speaker accepts. The 1000 ms cap is a sanity limit, not a measured one. A
-  timestamp far outside the speaker's buffering window is known to cause silence (see
+- The largest and the most negative lead a speaker accepts. The -1000 and 1000 ms caps are sanity
+  limits, not measured ones. Development notes say that an SPTP clock epoch far from the speaker's
+  gives no audible output, and no dated test of that is retained (see Open Questions in
   [Session Flow](../protocols/session-flow.md)); whether a large *lead* does the same is untested.
+- **A negative lead.** No negative lead has been sent to a speaker. Whether it moves audible
+  playout earlier by `|N|`, and from which magnitude dropouts start (expected once `|N|` exceeds
+  L), is untested, and so is group alignment with squeezelite or other players.
 - Behaviour with other speakers in a multiroom group. A lead adds latency, and group alignment with
   it has not been tested.
 - Behaviour on a Beosound Level as the receiver. The lead was exercised only against an Emerge
   (2026-11-30). Level sessions established on 2026-12-01 without a lead; no run with a lead
   against a Level is recorded.
 
-If you try it, start small (for example 50–200 ms) and tune by ear.
+If you try it, start small (for example 50–200 ms) and tune by ear. For a negative lead, start
+close to 0 and listen for dropouts.
 
 ## Options Reference
 
@@ -234,7 +267,7 @@ If you try it, start small (for example 50–200 ms) and tune by ear.
 | `--name` | string | — | Speaker friendly name, hostname or JID for mDNS resolution. Exact, case-insensitive match only; ambiguity is an error (use `--ip`) |
 | `--freq` | Hz (float) | `440.0` | Sine wave frequency (tone subcommand only) |
 | `--preroll-ms` | ms | `2000` | Silence preroll before audio; removes the session-start onset stutter. `0` = off |
-| `--lead-ms` | ms (0–1000) | `0` | Optional playout lead; **unverified tunable**, see above. Also `BEO_LEAD_MS`; the flag wins |
+| `--lead-ms` | ms (-1000 to 1000) | `0` | Optional playout lead; **unverified tunable**, see above; negative values stamp earlier (untested). Also `BEO_LEAD_MS`; the flag wins |
 | `<file>` | path | — | WAV file to stream (play subcommand only, positional) |
 
 Either `--ip` or `--name` is required for all subcommands.
@@ -263,7 +296,7 @@ Step 5/8: Starting SPTP responder...
 Step 5/8: SPTP responder running
 Step 6/8: XMPP session negotiation...
 Step 6/8: XMPP established — receiver=192.168.1.10:30000 codec=lc3plus render_delay=0ms
-Step 7/8: Starting heartbeat keepalive...
+Step 7/8: Starting TCP heartbeat (port 1234)...
 Step 7/8: Heartbeat spawned
 Step 8/8: Starting RTP audio sender...
 Step 8/8: silence preroll = 2000 ms (200 frames) before audio
@@ -310,8 +343,9 @@ A second signal during the cleanup forces an immediate exit with the same code a
   under "How the lead figures are measured" gives the time between a packet's stamp and the moment
   the packet appears in the capture. The capture point (leader host, listener host or a third
   host) is not recorded, so the figures do not say how late packets were at the speaker.
-  Earlier private analysis reported a median of about −4.7 ms; the public method gives about
-  −6 ms (stamp relative to the clock) and the page uses the public figures.
+  The envelope method reproduces about 4.6 ms (stamp behind the clock) from the public capture, so
+  the earlier private figure (about 4.7 ms) and the public interpolation figure (about 6 ms)
+  measure different things: without and with network delay.
 - **Was the native session smooth?** The project's tester reported it as smooth when listening.
   The capture holds no audio quality record and no acoustic measurement was made.
 - **Does an Emerge alone on the LAN send PTP without a peer?** The live test of 2026-12-01 covered

@@ -17,6 +17,7 @@
 //! beo-stream play song.wav --ip 192.168.1.10
 //! ffmpeg -i song.mp3 -f s16le -ar 48000 -ac 1 - | beo-stream pipe --ip 192.168.1.10
 //! beo-stream tone --ip 192.168.1.10 --lead-ms 100   # optional playout lead (unverified)
+//! beo-stream tone --ip 192.168.1.10 --lead-ms -50   # negative lead: stamps earlier (untested)
 //! ```
 //!
 //! ## Shutdown and exit codes
@@ -33,11 +34,17 @@
 //! `--lead-ms <MS>` (or the `BEO_LEAD_MS` environment variable; the flag wins) stamps
 //! every packet to play that many milliseconds after it is sent, shifting the RTP
 //! timestamp and the BEDE playout value together. Default 0 = off, which is exactly the
-//! previous behaviour. Accepted range 0..=1000.
+//! previous behaviour. Accepted range -1000..=1000.
+//!
+//! A negative lead stamps each packet that long before it is sent, for a sync group in
+//! which the speaker plays later than the other players. It is UNTESTED on hardware: if
+//! its magnitude exceeds the speaker's own playout delay, packets arrive after their play
+//! time.
 //!
 //! **Unverified:** whether a lead reduces audible stutter has not been confirmed on
-//! hardware. It adds the same amount of latency. The speaker's acceptance limit for large
-//! leads has not been measured. See `book/src/tools/beo-stream.md`.
+//! hardware. A positive lead adds the same amount of latency. The speaker's acceptance
+//! limits for large or negative leads have not been measured. See
+//! `book/src/tools/beo-stream.md`.
 //!
 //! ## Debug switch (test-only)
 //!
@@ -69,18 +76,23 @@ use beo_tools::{
 /// Stream audio to a B&O Mozart speaker using the Beolink Multiroom protocol.
 ///
 /// Runs the full 8-step session protocol: REST JID, mDNS advertisement, PTP grandmaster observation,
-/// PTP master, SPTP responder, XMPP negotiation, heartbeat keepalive, and RTP/BEDE sender.
+/// PTP master, SPTP responder, XMPP negotiation, TCP heartbeat, and RTP/BEDE sender.
 #[derive(Parser)]
 #[command(name = "beo-stream", version)]
 struct Cli {
-    /// Playout lead in milliseconds, 0..=1000 (default 0 = off; also settable via BEO_LEAD_MS).
+    /// Playout lead in milliseconds, -1000..=1000 (default 0 = off; also settable via BEO_LEAD_MS).
     ///
     /// Stamps each packet to play this long after it is sent, shifting the RTP timestamp
     /// and BEDE playout value together, which gives the receiver extra slack for late or
     /// bursty arrival at the cost of the same added latency. UNVERIFIED tunable: its effect
     /// on audible stutter has not been confirmed on hardware.
-    #[arg(long, global = true, value_name = "MS")]
-    lead_ms: Option<u32>,
+    ///
+    /// A negative lead stamps each packet that long before it is sent, for a sync group in
+    /// which the speaker plays later than the other players. It is UNTESTED on hardware: if
+    /// its magnitude exceeds the speaker's own playout delay, packets arrive after their
+    /// play time.
+    #[arg(long, global = true, value_name = "MS", allow_negative_numbers = true)]
+    lead_ms: Option<i32>,
 
     /// Silence preroll in milliseconds before audio starts (default 2000; 0 = off).
     ///
@@ -297,7 +309,7 @@ enum SessionOutcome {
 /// [`SessionOutcome::Interrupted`] and drops what was built so far.
 async fn run_session<F>(
     speaker_ip: &str,
-    lead_ms: u32,
+    lead_ms: i32,
     preroll_ms: u32,
     reverse_handshake: bool,
     mut payload_source: F,
@@ -435,6 +447,9 @@ where
     .map_err(|e| anyhow::anyhow!("XMPP session failed: {}", e))?;
     let xmpp_info = xmpp_session.info().clone();
 
+    // Legacy clamp, kept so behaviour is unchanged; the XMPP value is always 0
+    // (deprecated field).
+    #[allow(deprecated)]
     let render_delay_ms = if xmpp_info.render_delay_ms <= 1000 {
         xmpp_info.render_delay_ms
     } else {
@@ -450,7 +465,7 @@ where
     );
 
     // ── Step 7: StartHeartbeat ───────────────────────────────────────────────
-    eprintln!("Step 7/8: Starting heartbeat keepalive...");
+    eprintln!("Step 7/8: Starting TCP heartbeat (port 1234)...");
     let speaker_ip_hb = speaker_ip.to_string();
     tokio::spawn(async move {
         if let Err(e) = heartbeat::run_heartbeat(&speaker_ip_hb).await {
@@ -532,11 +547,8 @@ where
             preroll_ms, preroll_left
         );
     }
-    if lead_ms > 0 {
-        eprintln!(
-            "Step 8/8: playout lead = {} ms (UNVERIFIED tunable; adds {} ms latency)",
-            lead_ms, lead_ms
-        );
+    if let Some(line) = lead_step_line(lead_ms) {
+        eprintln!("{line}");
     }
     let mut inner_source = instrumented_source;
     let preroll_source = move || {
@@ -550,7 +562,7 @@ where
         inner_source()
     };
     let mut speaker_left = xmpp_session.speaker_left();
-    let sender = rtp_bede::run_rtp_sender_with_stats(
+    let sender = rtp_bede::run_rtp_sender_with_stats_signed(
         &socket,
         target_addr,
         clock.clone(),
@@ -841,15 +853,16 @@ fn reverse_handshake_from_env(env: Option<&str>) -> anyhow::Result<bool> {
 ///
 /// Precedence: the `--lead-ms` flag, then the `BEO_LEAD_MS` environment variable, then
 /// 0 (off). Invalid or out-of-range values are an error and are never silently ignored.
-fn resolve_lead_ms(flag: Option<u32>, env: Option<&str>) -> anyhow::Result<u32> {
-    use beo_mozart::rtp_bede::MAX_LEAD_MS;
+fn resolve_lead_ms(flag: Option<i32>, env: Option<&str>) -> anyhow::Result<i32> {
+    use beo_mozart::rtp_bede::{MAX_LEAD_MS, MIN_LEAD_MS};
 
     let (value, source) = match (flag, env) {
-        (Some(v), _) => (u64::from(v), "--lead-ms"),
+        (Some(v), _) => (i64::from(v), "--lead-ms"),
         (None, Some(raw)) => {
-            let parsed = raw.trim().parse::<u64>().map_err(|_| {
+            let parsed = raw.trim().parse::<i64>().map_err(|_| {
                 anyhow::anyhow!(
-                    "BEO_LEAD_MS must be a whole number of milliseconds (0..={}), got {:?}",
+                    "BEO_LEAD_MS must be a whole number of milliseconds ({}..={}), got {:?}",
+                    MIN_LEAD_MS,
                     MAX_LEAD_MS,
                     raw
                 )
@@ -859,15 +872,30 @@ fn resolve_lead_ms(flag: Option<u32>, env: Option<&str>) -> anyhow::Result<u32> 
         (None, None) => return Ok(0),
     };
 
-    if value > u64::from(MAX_LEAD_MS) {
+    if value < i64::from(MIN_LEAD_MS) || value > i64::from(MAX_LEAD_MS) {
         anyhow::bail!(
-            "{} must be between 0 and {} ms, got {}",
+            "{} must be between {} and {} ms, got {}",
             source,
+            MIN_LEAD_MS,
             MAX_LEAD_MS,
             value
         );
     }
-    Ok(value as u32)
+    Ok(i32::try_from(value)?)
+}
+
+/// The Step 8/8 line announcing a playout lead, or `None` for no lead.
+fn lead_step_line(lead_ms: i32) -> Option<String> {
+    match lead_ms {
+        0 => None,
+        n if n > 0 => Some(format!(
+            "Step 8/8: playout lead = {n} ms (UNVERIFIED tunable; adds {n} ms latency)"
+        )),
+        n => Some(format!(
+            "Step 8/8: playout lead = {n} ms (UNVERIFIED tunable, untested on hardware; stamps {} ms earlier than the send time)",
+            n.unsigned_abs()
+        )),
+    }
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -1082,6 +1110,10 @@ mod tests {
     #[test]
     fn test_lead_flag_wins_over_env() {
         assert_eq!(super::resolve_lead_ms(Some(100), Some("400")).unwrap(), 100);
+        assert_eq!(
+            super::resolve_lead_ms(Some(-100), Some("400")).unwrap(),
+            -100
+        );
         // The flag wins even when the env value would have been invalid.
         assert_eq!(super::resolve_lead_ms(Some(0), Some("garbage")).unwrap(), 0);
     }
@@ -1091,19 +1123,37 @@ mod tests {
         assert_eq!(super::resolve_lead_ms(None, Some("250")).unwrap(), 250);
         assert_eq!(super::resolve_lead_ms(None, Some(" 50 ")).unwrap(), 50);
         assert_eq!(super::resolve_lead_ms(None, Some("0")).unwrap(), 0);
+        assert_eq!(super::resolve_lead_ms(None, Some("-250")).unwrap(), -250);
+        assert_eq!(
+            super::resolve_lead_ms(None, Some(" -1000 ")).unwrap(),
+            -1000
+        );
     }
 
     #[test]
     fn test_lead_range_is_enforced() {
         assert_eq!(super::resolve_lead_ms(Some(1000), None).unwrap(), 1000);
+        assert_eq!(super::resolve_lead_ms(Some(-1000), None).unwrap(), -1000);
         assert!(super::resolve_lead_ms(Some(1001), None).is_err());
-        assert!(super::resolve_lead_ms(None, Some("1001")).is_err());
-        assert!(super::resolve_lead_ms(None, Some("99999999999")).is_err());
+        let err = super::resolve_lead_ms(Some(-1001), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("-1000"), "error should give the range: {err}");
+        assert!(
+            err.contains("--lead-ms"),
+            "error should name the flag: {err}"
+        );
+        for bad in ["1001", "-1001", "99999999999", "-99999999999"] {
+            assert!(
+                super::resolve_lead_ms(None, Some(bad)).is_err(),
+                "BEO_LEAD_MS={bad} must be rejected"
+            );
+        }
     }
 
     #[test]
     fn test_lead_invalid_env_is_an_error_not_ignored() {
-        for bad in ["", "abc", "-5", "1.5", "100ms"] {
+        for bad in ["", "abc", "1.5", "100ms", "--5", "- 5"] {
             let err = super::resolve_lead_ms(None, Some(bad))
                 .unwrap_err()
                 .to_string();
@@ -1112,6 +1162,99 @@ mod tests {
                 "error should name the variable: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_cli_accepts_negative_lead_ms() {
+        use clap::Parser;
+        let parse = |args: &[&str]| super::Cli::try_parse_from(args).map(|cli| cli.lead_ms);
+
+        // After the subcommand, before it, and in the `=` form.
+        assert_eq!(
+            parse(&[
+                "beo-stream",
+                "tone",
+                "--ip",
+                "192.168.1.10",
+                "--lead-ms",
+                "-250"
+            ])
+            .unwrap(),
+            Some(-250)
+        );
+        assert_eq!(
+            parse(&[
+                "beo-stream",
+                "--lead-ms",
+                "-250",
+                "tone",
+                "--ip",
+                "192.168.1.10"
+            ])
+            .unwrap(),
+            Some(-250)
+        );
+        assert_eq!(
+            parse(&[
+                "beo-stream",
+                "tone",
+                "--ip",
+                "192.168.1.10",
+                "--lead-ms=-1000"
+            ])
+            .unwrap(),
+            Some(-1000)
+        );
+        assert_eq!(
+            parse(&[
+                "beo-stream",
+                "tone",
+                "--ip",
+                "192.168.1.10",
+                "--lead-ms",
+                "250"
+            ])
+            .unwrap(),
+            Some(250)
+        );
+        // Only numbers may start with a hyphen.
+        assert!(parse(&[
+            "beo-stream",
+            "tone",
+            "--ip",
+            "192.168.1.10",
+            "--lead-ms",
+            "-x"
+        ])
+        .is_err());
+        // Parsing does not range-check; resolve_lead_ms does.
+        assert_eq!(
+            parse(&[
+                "beo-stream",
+                "tone",
+                "--ip",
+                "192.168.1.10",
+                "--lead-ms",
+                "-5000"
+            ])
+            .unwrap(),
+            Some(-5000)
+        );
+        assert!(super::resolve_lead_ms(Some(-5000), None).is_err());
+    }
+
+    #[test]
+    fn test_lead_step_line() {
+        assert_eq!(super::lead_step_line(0), None);
+        assert_eq!(
+            super::lead_step_line(100).as_deref(),
+            Some("Step 8/8: playout lead = 100 ms (UNVERIFIED tunable; adds 100 ms latency)")
+        );
+        let s = super::lead_step_line(-250).expect("a negative lead prints a line");
+        assert!(s.starts_with("Step 8/8: playout lead = -250 ms"), "{s}");
+        assert!(s.contains("UNVERIFIED"), "{s}");
+        assert!(s.contains("untested on hardware"), "{s}");
+        assert!(s.contains("stamps 250 ms earlier"), "{s}");
     }
 
     // ── Reverse handshake debug switch ───────────────────────────────
