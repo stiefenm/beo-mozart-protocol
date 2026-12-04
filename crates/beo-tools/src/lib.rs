@@ -1899,12 +1899,16 @@ mod tests {
         let pid = child.id();
         let handle = MdnsHandle::Avahi(vec![child]);
 
-        // Confirm the process is alive and running before drop.
+        // Confirm the process is alive before drop. Under load a freshly spawned child can
+        // still be in D (uninterruptible wait, e.g. while exec pages in the binary), so any
+        // live state counts: S, R or D.
         let status_before =
             std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap_or_default();
         assert!(
-            status_before.contains("State:\tS") || status_before.contains("State:\tR"),
-            "sleep process (pid={}) should be running (S or R) before drop, got: {}",
+            status_before.contains("State:\tS")
+                || status_before.contains("State:\tR")
+                || status_before.contains("State:\tD"),
+            "sleep process (pid={}) should be alive (S, R or D) before drop, got: {}",
             pid,
             status_before
                 .lines()
@@ -1915,18 +1919,24 @@ mod tests {
         // Drop the handle — this should kill the child.
         drop(handle);
 
-        // Wait briefly for the OS to process the kill signal.
-        std::thread::sleep(std::time::Duration::from_millis(50));
-
         // After kill(), the process is either:
         // - Gone entirely (no /proc entry) — if something else waited for it
         // - A Zombie (Z state) — killed but not yet waited on
-        // Either way it is no longer running, which is what we verify.
-        let status_after =
-            std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap_or_default();
-        let is_still_running = status_after.contains("State:\tS")
-            || status_after.contains("State:\tR")
-            || status_after.contains("State:\tD");
+        // Either way it is no longer running, which is what we verify. Poll for up to 2 s
+        // instead of a fixed short sleep, so a loaded machine does not fail the test.
+        let running = |st: &str| {
+            st.contains("State:\tS") || st.contains("State:\tR") || st.contains("State:\tD")
+        };
+        let mut status_after = String::new();
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            status_after =
+                std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap_or_default();
+            if !running(&status_after) {
+                break;
+            }
+        }
+        let is_still_running = running(&status_after);
         assert!(
             !is_still_running,
             "sleep process (pid={}) should not be running after MdnsHandle::Avahi drop; state: {}",
