@@ -901,3 +901,549 @@ fn audit_exits_1_for_a_foreign_mdns_instance_and_never_prints_the_name() {
         String::from_utf8_lossy(&res.stdout)
     );
 }
+
+// ── findings report ───────────────────────────────────────────────────────────
+
+fn hex_of(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn findings_report_lists_input_frames_privately() {
+    let d = tmp("findings-report");
+    let (inp, out, map, rep) = (
+        d.join("in.pcap"),
+        d.join("out.pcap"),
+        d.join("map.json"),
+        d.join("findings.txt"),
+    );
+    let secret_serial = "41000007";
+    let real = jid("6476", "2000007", secret_serial);
+    let stanza = format!("<iq to=\"{real}\"/>");
+    let (head, tail) = stanza.as_bytes().split_at(19);
+    // Input frame 1 is dropped (ICMP), so the two segments are input frames 2 and 3 but
+    // output frames 1 and 2: the report must name the input number.
+    write_recs(
+        &inp,
+        vec![
+            icmp(MAC_A, MAC_B, IP_A, IP_B),
+            tcp_seq((MAC_A, MAC_B), (IP_A, IP_B), 700, head),
+            tcp_seq((MAC_A, MAC_B), (IP_A, IP_B), 700 + head.len() as u32, tail),
+        ],
+    );
+    let (ha, hb) = (ip_str(IP_A), ip_str(IP_B));
+    let res = run_cli(&[
+        inp.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--host",
+        &ha,
+        "--host",
+        &hb,
+        "--mapping",
+        map.to_str().unwrap(),
+        "--findings-report",
+        rep.to_str().unwrap(),
+    ]);
+    assert!(!res.status.success(), "the self-audit must refuse");
+    assert!(!out.exists(), "output must be deleted");
+    assert!(!map.exists(), "no mapping file for a refused output");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr),
+    );
+    assert!(stderr.contains("self-audit failed"), "wrong failure");
+    for text in [&stdout, &stderr] {
+        assert!(
+            !text.contains(secret_serial) && !text.contains(&hex_of(secret_serial)),
+            "stdout or stderr shows a matched value"
+        );
+    }
+
+    let report = std::fs::read_to_string(&rep).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&rep).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "report is owner-only");
+    }
+    let rows: Vec<&str> = report
+        .lines()
+        .filter(|l| l.starts_with("in_frame="))
+        .collect();
+    assert_eq!(rows.len(), 1, "one row per finding");
+    let row = rows[0];
+    assert!(
+        report.contains("input: in.pcap\n"),
+        "header names the input"
+    );
+    assert!(report.contains("frames_in: 3\n") && report.contains("frames_out: 2\n"));
+    assert!(report.contains("findings: 1\n"));
+    for want in [
+        "in_frame=2 ",
+        "out_frame=1 ",
+        "proto=tcp 40000->5222 xmpp ",
+        "class=straddling ",
+    ] {
+        assert!(row.contains(want), "row lacks {want:?}");
+    }
+    assert!(row.contains("offset="), "row has the offset");
+    // The matched bytes are the JID without its domain, as hex and as text.
+    let matched = real.split('@').next().unwrap();
+    assert!(row.contains(&format!("len={} ", matched.len())));
+    assert!(row.contains(&format!("hex={} ", hex_of(matched))));
+    assert!(row.contains(&format!("text=\"{matched}\"")));
+}
+
+#[test]
+fn findings_report_is_written_for_a_clean_run_too() {
+    let d = tmp("findings-report-clean");
+    let (inp, out, rep) = (
+        d.join("in.pcap"),
+        d.join("out.pcap"),
+        d.join("findings.txt"),
+    );
+    write_pcap(&inp, &sample_capture());
+    let (ha, hb) = (ip_str(IP_A), ip_str(IP_B));
+    let res = run_cli(&[
+        inp.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--host",
+        &ha,
+        "--host",
+        &hb,
+        "--findings-report",
+        rep.to_str().unwrap(),
+    ]);
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let report = std::fs::read_to_string(&rep).unwrap();
+    assert!(report.contains("findings: 0\n"));
+    assert!(report.contains("frames_in: 12\n") && report.contains("frames_out: 6\n"));
+    assert!(!report.lines().any(|l| l.starts_with("in_frame=")));
+}
+
+#[test]
+fn findings_report_path_equal_to_input_or_output_is_refused() {
+    let d = tmp("findings-report-same");
+    let (inp, out, map) = (d.join("in.pcap"), d.join("out.pcap"), d.join("map.json"));
+    write_pcap(&inp, &sample_capture());
+    let before = std::fs::read(&inp).unwrap();
+    let (ha, hb) = (ip_str(IP_A), ip_str(IP_B));
+    // The report path equals the input, the output, or the mapping path.
+    for (name, report) in [("input", &inp), ("output", &out), ("mapping", &map)] {
+        let res = run_cli(&[
+            inp.to_str().unwrap(),
+            out.to_str().unwrap(),
+            "--host",
+            &ha,
+            "--host",
+            &hb,
+            "--mapping",
+            map.to_str().unwrap(),
+            "--findings-report",
+            report.to_str().unwrap(),
+        ]);
+        assert!(!res.status.success(), "{name}: must be refused");
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            err.contains("--findings-report must differ"),
+            "{name}: {err}"
+        );
+        assert_eq!(std::fs::read(&inp).unwrap(), before, "{name}: input intact");
+        assert!(!out.exists(), "{name}: no output file was opened");
+        assert!(!map.exists(), "{name}: no mapping file was opened");
+    }
+}
+
+/// The same file spelled differently (`sub/../out.pcap`) is refused even though the output
+/// does not exist yet, so the report cannot overwrite the anonymized capture.
+#[test]
+fn findings_report_path_spelled_differently_is_refused() {
+    let d = tmp("findings-report-spelled");
+    let (inp, out) = (d.join("in.pcap"), d.join("out.pcap"));
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let spelled = d.join("sub").join("..").join("out.pcap");
+    write_pcap(&inp, &sample_capture());
+    let (ha, hb) = (ip_str(IP_A), ip_str(IP_B));
+    let res = run_cli(&[
+        inp.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--host",
+        &ha,
+        "--host",
+        &hb,
+        "--findings-report",
+        spelled.to_str().unwrap(),
+    ]);
+    assert!(!res.status.success(), "must be refused");
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("--findings-report must differ"), "{err}");
+    assert!(!out.exists(), "no output file was opened");
+}
+
+/// A findings report that cannot be written does not hide the self-audit failure.
+#[test]
+fn unwritable_findings_report_does_not_hide_the_self_audit_failure() {
+    let d = tmp("findings-report-unwritable");
+    let (inp, out) = (d.join("in.pcap"), d.join("out.pcap"));
+    let report = d.join("no-such-dir").join("findings.txt");
+    let real = jid("6476", "2000007", "41000007");
+    let stanza = format!("<iq to=\"{real}\"/>");
+    let (head, tail) = stanza.as_bytes().split_at(19);
+    write_recs(
+        &inp,
+        vec![
+            tcp_seq((MAC_A, MAC_B), (IP_A, IP_B), 700, head),
+            tcp_seq((MAC_A, MAC_B), (IP_A, IP_B), 700 + head.len() as u32, tail),
+        ],
+    );
+    let (ha, hb) = (ip_str(IP_A), ip_str(IP_B));
+    let res = run_cli(&[
+        inp.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--host",
+        &ha,
+        "--host",
+        &hb,
+        "--findings-report",
+        report.to_str().unwrap(),
+    ]);
+    assert!(!res.status.success());
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(err.contains("self-audit failed"), "{err}");
+    assert!(err.contains("could not be written"), "{err}");
+    assert!(!out.exists(), "output must be deleted");
+}
+
+// ── publisher-host mDNS identity and RTP payload ──────────────────────────────
+
+/// One mDNS resource record (class IN with the cache-flush bit, TTL 120).
+fn mdns_rr(owner: &[&str], rtype: u16, rdata: &[u8]) -> Vec<u8> {
+    let mut v = dns_name(owner);
+    v.extend_from_slice(&rtype.to_be_bytes());
+    v.extend_from_slice(&[0x80, 1, 0, 0, 0, 120]);
+    v.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    v.extend_from_slice(rdata);
+    v
+}
+
+/// An mDNS response made of the given records.
+fn mdns_response(records: &[Vec<u8>]) -> Vec<u8> {
+    let mut msg = vec![0, 0, 0x84, 0, 0, 0, 0, records.len() as u8, 0, 0, 0, 0];
+    for r in records {
+        msg.extend_from_slice(r);
+    }
+    msg
+}
+
+/// TXT record data: one length-prefixed string per entry.
+fn txt_data(entries: &[String]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for e in entries {
+        v.push(e.len() as u8);
+        v.extend_from_slice(e.as_bytes());
+    }
+    v
+}
+
+fn srv_data(port: u16, target: &[&str]) -> Vec<u8> {
+    let mut v = vec![0, 0, 0, 0];
+    v.extend_from_slice(&port.to_be_bytes());
+    v.extend_from_slice(&dns_name(target));
+    v
+}
+
+/// Link-local IPv6 address with the modified EUI-64 interface ID of `mac`.
+fn v6_of_mac(mac: [u8; 6]) -> [u8; 16] {
+    [
+        0xfe,
+        0x80,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        mac[0] ^ 2,
+        mac[1],
+        mac[2],
+        0xff,
+        0xfe,
+        mac[3],
+        mac[4],
+        mac[5],
+    ]
+}
+
+fn positions(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    let lower = |b: &[u8]| b.to_ascii_lowercase();
+    let (h, n) = (lower(hay), lower(needle));
+    (0..=h.len().saturating_sub(n.len()))
+        .filter(|&i| h[i..].starts_with(&n))
+        .collect()
+}
+
+/// `Spk`, one letter, then `x` padding: the library's friendly-name placeholder.
+fn is_name_placeholder(b: &[u8]) -> bool {
+    b.len() >= 4
+        && b.starts_with(b"Spk")
+        && b[3].is_ascii_alphabetic()
+        && b[4..].iter().all(|c| *c == b'x')
+}
+
+#[test]
+fn host_mdns_identity_is_rewritten() {
+    let d = tmp("host-mdns");
+    let (inp, out, map) = (d.join("in.pcap"), d.join("out.pcap"), d.join("map.json"));
+    let host = ["quartz", "node"].concat();
+    let friendly = ["Studio", "Hub"].concat();
+    let instance = "console-0001";
+    let txt = txt_data(&[
+        format!("fn={friendly}"),
+        "fb=rel".to_string(),
+        format!("name={friendly}"),
+    ]);
+    let publisher = mdns_response(&[
+        mdns_rr(&[&host, "local"], 1, &IP_A),
+        mdns_rr(&[&host, "local"], 28, &v6_of_mac(MAC_A)),
+        mdns_rr(
+            &[instance, "_beocore", "_tcp", "local"],
+            33,
+            &srv_data(5222, &[&host, "local"]),
+        ),
+        mdns_rr(&[instance, "_beocore", "_tcp", "local"], 16, &txt),
+        mdns_rr(
+            &["_beocore", "_tcp", "local"],
+            12,
+            &dns_name(&[instance, "_beocore", "_tcp", "local"]),
+        ),
+    ]);
+    // A speaker's own host record: B&O-prefixed, so it is not the publisher's identity.
+    let speaker_host = ["Beosound-Level-", "8765", "4321"].concat();
+    let speaker = mdns_response(&[mdns_rr(&[&speaker_host, "local"], 1, &IP_B)]);
+    write_recs(
+        &inp,
+        vec![
+            udp(MAC_A, MCAST_MAC, IP_A, MCAST_IP, 5353, 5353, &publisher),
+            udp(MAC_B, MCAST_MAC, IP_B, MCAST_IP, 5353, 5353, &speaker),
+        ],
+    );
+    let (ha, hb) = (ip_str(IP_A), ip_str(IP_B));
+    let res = run_cli(&[
+        inp.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--host",
+        &ha,
+        "--host",
+        &hb,
+        "--mapping",
+        map.to_str().unwrap(),
+    ]);
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let got = read_pcap(&out);
+    assert_eq!(got.len(), 2);
+    let (before, after) = (
+        l4_payload(&udp(
+            MAC_A, MCAST_MAC, IP_A, MCAST_IP, 5353, 5353, &publisher,
+        ))
+        .to_vec(),
+        l4_payload(&got[0].data).to_vec(),
+    );
+    assert_eq!(before.len(), after.len(), "rewrites are in place");
+
+    // The hostname (A and AAAA owner, SRV target) and both TXT values are placeholders.
+    let host_at = positions(&before, host.as_bytes());
+    let friendly_at = positions(&before, friendly.as_bytes());
+    assert_eq!(host_at.len(), 3, "A owner, AAAA owner and SRV target");
+    assert_eq!(friendly_at.len(), 2, "fn= and name=");
+    for (&at, len) in host_at
+        .iter()
+        .map(|a| (a, host.len()))
+        .chain(friendly_at.iter().map(|a| (a, friendly.len())))
+    {
+        assert!(
+            is_name_placeholder(&after[at..at + len]),
+            "a name at offset {at} is not a placeholder"
+        );
+    }
+    assert!(positions(&after, host.as_bytes()).is_empty());
+    assert!(positions(&after, friendly.as_bytes()).is_empty());
+
+    // Everything else is unchanged except the two address records.
+    let a_at = positions(&before, &IP_A);
+    let v6_at = positions(&before, &v6_of_mac(MAC_A));
+    assert_eq!((a_at.len(), v6_at.len()), (1, 1));
+    let allowed = |i: usize| {
+        host_at.iter().any(|&a| (a..a + host.len()).contains(&i))
+            || friendly_at
+                .iter()
+                .any(|&a| (a..a + friendly.len()).contains(&i))
+            || (a_at[0]..a_at[0] + 4).contains(&i)
+            || (v6_at[0]..v6_at[0] + 16).contains(&i)
+    };
+    for i in (0..before.len()).filter(|&i| before[i] != after[i]) {
+        assert!(allowed(i), "byte {i} changed outside the rewritten fields");
+    }
+
+    // The speaker's host record keeps its B&O-prefixed name.
+    let spk = l4_payload(&got[1].data);
+    assert!(positions(spk, b"Beosound-Level-").len() == 1);
+    assert!(positions(spk, b"Spk").is_empty());
+
+    // The mapping lists the names, and both audits of the output pass.
+    let m = load_mapping(&map).unwrap();
+    for original in [&host, &friendly] {
+        assert!(
+            m.replacements
+                .iter()
+                .any(|r| r.class == "name" && r.original.eq_ignore_ascii_case(original)),
+            "mapping lacks a name"
+        );
+    }
+    for extra in [&[][..], &["--mapping", map.to_str().unwrap()][..]] {
+        let mut args = vec![out.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let res = run_sub("audit", &args);
+        assert_eq!(res.status.code(), Some(0), "audit of the output");
+    }
+}
+
+#[test]
+fn txt_name_followed_by_an_alphanumeric_length_byte_is_rewritten() {
+    let d = tmp("txt-name-digit");
+    let (inp, out) = (d.join("in.pcap"), d.join("out.pcap"));
+    let friendly = ["Studio", "Hub"].concat();
+    // The entry after `name=` is 51 bytes long, and 51 is the ASCII digit `3`: a word
+    // search bounded by non-alphanumeric bytes would not end the name there.
+    let txt = txt_data(&[format!("name={friendly}"), format!("xx={}", "a".repeat(48))]);
+    assert_eq!(txt[txt.len() - 51 - 1], b'3');
+    let msg = mdns_response(&[mdns_rr(
+        &["console-0001", "_beocore", "_tcp", "local"],
+        16,
+        &txt,
+    )]);
+    write_recs(
+        &inp,
+        vec![udp(MAC_A, MCAST_MAC, IP_A, MCAST_IP, 5353, 5353, &msg)],
+    );
+    let ha = ip_str(IP_A);
+    let res = run_cli(&[inp.to_str().unwrap(), out.to_str().unwrap(), "--host", &ha]);
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let got = read_pcap(&out);
+    assert!(positions(l4_payload(&got[0].data), friendly.as_bytes()).is_empty());
+    assert_eq!(
+        run_sub("audit", &[out.to_str().unwrap()]).status.code(),
+        Some(0)
+    );
+}
+
+/// RTP version 2 with the RFC 5285 `0xBEDE` extension (4 words), then `audio`.
+fn bede_rtp(audio: &[u8]) -> Vec<u8> {
+    let mut p = vec![0x90, 97, 0, 1, 0, 0, 0, 10, 0, 0, 0, 1];
+    p.extend_from_slice(&[0xbe, 0xde, 0, 4]);
+    p.extend_from_slice(&[0u8; 16]);
+    p.extend_from_slice(audio);
+    p
+}
+
+/// A private mapping whose only original is `original`.
+fn name_mapping(original: &str) -> String {
+    format!(
+        "{{\"version\":1,\"hosts\":[],\"keep_ports\":[],\"replacements\":[],\
+         \"originals\":[\"{original}\"],\"frames\":{{\"input\":0,\"output\":0}},\"dropped\":{{}}}}"
+    )
+}
+
+#[test]
+fn rtp_payload_is_not_scanned_for_names() {
+    let d = tmp("rtp-names");
+    let name = ["Studio", "Hub"].concat();
+    let map = d.join("map.json");
+    std::fs::write(&map, name_mapping(&name)).unwrap();
+    // Audio bytes that happen to spell the learned name between spaces, on a port that is not
+    // one of the binary ones.
+    let audio = format!("\x11\x22 {name} \x33\x44");
+    let audit = |name: &str, payload: &[u8]| -> Option<i32> {
+        let cap = d.join(name);
+        write_recs(
+            &cap,
+            vec![udp(
+                PH_MAC_A, PH_MAC_B, PH_IP_A, PH_IP_B, 40_000, 40_000, payload,
+            )],
+        );
+        run_sub(
+            "audit",
+            &[cap.to_str().unwrap(), "--mapping", map.to_str().unwrap()],
+        )
+        .status
+        .code()
+    };
+    // In RTP audio payload: no finding.
+    assert_eq!(audit("rtp.pcap", &bede_rtp(audio.as_bytes())), Some(0));
+    // The same bytes as plain UDP text on that port: a finding.
+    assert_eq!(audit("text.pcap", audio.as_bytes()), Some(1));
+    // In the RTP header and extension words the audit still looks.
+    let mut header_hit = bede_rtp(b"\x11\x22\x33\x44");
+    header_hit[17..17 + name.len()].copy_from_slice(name.as_bytes());
+    assert_eq!(audit("header.pcap", &header_hit), Some(1));
+}
+
+#[test]
+fn rtp_payload_on_a_kept_port_is_not_rewritten() {
+    let d = tmp("rtp-kept-port");
+    let (inp, out, map) = (d.join("in.pcap"), d.join("out.pcap"), d.join("map.json"));
+    let name = ["Studio", "Hub"].concat();
+    let audio = format!("\x11\x22 {name} \x33\x44");
+    let rtp = bede_rtp(audio.as_bytes());
+    // The XMPP stanza teaches the anonymizer the name.
+    let stanza = format!("<x name='{name}'/>");
+    write_recs(
+        &inp,
+        vec![
+            tcp_seq((MAC_A, MAC_B), (IP_A, IP_B), 1, stanza.as_bytes()),
+            udp(MAC_A, MAC_B, IP_A, IP_B, 40_000, 40_000, &rtp),
+        ],
+    );
+    let (ha, hb) = (ip_str(IP_A), ip_str(IP_B));
+    let res = run_cli(&[
+        inp.to_str().unwrap(),
+        out.to_str().unwrap(),
+        "--host",
+        &ha,
+        "--host",
+        &hb,
+        "--keep-port",
+        "40000",
+        "--mapping",
+        map.to_str().unwrap(),
+    ]);
+    assert!(
+        res.status.success(),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let got = read_pcap(&out);
+    assert_eq!(got.len(), 2);
+    assert!(positions(l4_payload(&got[0].data), name.as_bytes()).is_empty());
+    assert_eq!(
+        l4_payload(&got[1].data),
+        &rtp[..],
+        "audio bytes are untouched"
+    );
+    for extra in [&[][..], &["--mapping", map.to_str().unwrap()][..]] {
+        let mut args = vec![out.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        assert_eq!(run_sub("audit", &args).status.code(), Some(0));
+    }
+}

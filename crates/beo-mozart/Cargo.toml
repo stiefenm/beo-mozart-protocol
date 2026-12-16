@@ -1,6 +1,6 @@
 [package]
 name = "beo-mozart"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Rust library for the Bang & Olufsen Mozart platform's Beolink Multiroom audio streaming protocol"
@@ -9,20 +9,23 @@ license = "MIT OR Apache-2.0"
 [features]
 default = ["codec-lc3plus"]
 codec-lc3plus = ["dep:liblc3-sys"]
-tokio = ["dep:tokio"]
+tokio = ["dep:tokio", "dep:socket2"]
+watcher = ["tokio", "dep:tokio-tungstenite", "dep:futures-util", "dep:serde_json"]
 pcap-tests = ["dep:pcap", "dep:etherparse"]
 
 [dependencies]
 bytes = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-winnow = { workspace = true }
-deku = { workspace = true }
 mdns-sd = { workspace = true }
 liblc3-sys = { path = "../liblc3-sys", optional = true }
 tokio = { workspace = true, optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
 pcap = { version = "2.4", optional = true }
 etherparse = { version = "0.20", optional = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
+serde_json = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -30,7 +33,11 @@ libc = "0.2"
 [dev-dependencies]
 proptest = { workspace = true }
 tracing-subscriber = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "signal"] }
+# The session example writes and its tests read the timing record; the library keeps
+# serde_json optional (watcher feature).
+serde_json = { workspace = true }
 
 [[example]]
 name = "session"
-required-features = ["tokio"]
+required-features = ["tokio", "codec-lc3plus"]

@@ -13,7 +13,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  FEATURES: beo-tools/codec-lc3plus,beo-tools/pcap-analysis,beo-mozart/pcap-tests
+  FEATURES: beo-tools/codec-lc3plus,beo-tools/pcap-analysis,beo-mozart/pcap-tests,beo-mozart/watcher
 
 jobs:
   lint:
@@ -40,17 +40,28 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --features "$FEATURES" -- -D warnings
 
+      # `FEATURES` always includes the watcher, so this is the only leg that lints
+      # the code and tests of the tokio-only configuration (no watcher).
+      - name: Clippy (tokio without the watcher)
+        run: cargo clippy -p beo-mozart --no-default-features --features tokio --all-targets -- -D warnings
+
       - name: Check feature combinations
         run: |
           cargo check -p beo-mozart --no-default-features
           cargo check -p beo-mozart --no-default-features --features tokio
+          cargo check -p beo-mozart --no-default-features --features watcher
           cargo check -p beo-mozart --no-default-features --features codec-lc3plus
           cargo check -p beo-tools
 
       - name: Rustdoc (beo-mozart, warnings denied)
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc -p beo-mozart --no-deps --features tokio
+        run: cargo doc -p beo-mozart --no-deps --features watcher
+
+      - name: Rustdoc (beo-tools, warnings denied)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p beo-tools --no-deps --features codec-lc3plus
 
   test:
     if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
@@ -70,6 +81,16 @@ jobs:
       # Includes the capture tests that replay captures/session-lifecycle.pcap.
       - name: Run tests
         run: cargo test --workspace --features "$FEATURES"
+
+      # The watcher is on in the run above; this one runs the tests and the
+      # no-watcher code paths of the tokio-only configuration.
+      - name: Run tests (tokio without the watcher)
+        run: cargo test -p beo-mozart --no-default-features --features tokio --lib
+
+      # `cargo test` builds examples but does not run their unit tests unless the
+      # example is named; the session example has tests of its arguments and record.
+      - name: Run the tests of the session example
+        run: cargo test -p beo-mozart --features tokio,codec-lc3plus --example session
 
   msrv:
     if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
@@ -91,6 +112,9 @@ jobs:
 
       - name: Test on the minimum supported Rust version
         run: cargo test --workspace --features "$FEATURES"
+
+      - name: Test on the minimum supported Rust version (tokio without the watcher)
+        run: cargo test -p beo-mozart --no-default-features --features tokio --lib
 
   docs:
     if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
@@ -144,3 +168,18 @@ jobs:
             --root-dir ${{ github.workspace }}
             README.md TESTING.md CONTRIBUTING.md COMPATIBILITY.md CHANGELOG.md
             'docs/*.md' 'book/src/**/*.md'
+
+  # Dependency policy from deny.toml: licences, advisories, bans and sources.
+  # Duplicate versions of a crate only warn.
+  deny:
+    if: github.event.repository.visibility == 'public' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features

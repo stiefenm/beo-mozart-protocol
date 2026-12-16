@@ -403,7 +403,24 @@ take a lead of 0 or more. A negative lead stamps each packet before its send
 time; the counter saturates at 0 (code-derived). The listener plays at stamp +
 L, so a lead of -X leaves a packet L - X instead of L to arrive. With X larger
 than L, packets arrive after their play time; the expected result is dropouts or
-silence. No negative lead has been sent to a speaker, so this is untested.
+silence; that case is untested. Measured for a negative lead (live test,
+2026-12-15, one Beosound Level 6476, firmware 6.5.0.26, the library's `Session`
+through its `session` example, a prepared session started 30 s after
+`prepare()` returned, 500 ms preroll, microphone recordings of a 4000 Hz tone,
+3 runs per value and 1 control run with lead 0): a lead of -250 moved the
+audible start 261.5 ms earlier and a lead of -500 moved it 505.1 ms earlier
+(medians against the control), and the recorded tone had no level drop in any
+of the six runs apart from the test tone's own marker gaps. The time from the
+send of a frame to its sound at the microphone was 954.5 ms at lead 0, 698.3 ms
+at -250 and 445.0 ms at -500 (medians). That time includes more than L (the
+decoder, the speaker's output path and the sound's way to the microphone, less
+the unmeasured playback latency of the host's synchronisation click), so it is
+not a measurement of L; it shows that the Level's output followed the stamp by
+the lead's magnitude within about 13 ms. On one Beosound Emerge 2738 a single
+run at -250 started about 268 ms earlier than two control runs, and its
+recording was too weak to judge whether the start was clean. Not measured: a
+lead beyond -500, a negative lead on a start right after the session is set
+up, a negative lead through `beo-stream`, and alignment with other players.
 `SessionConfig::lead_ms`, `MIN_LEAD_MS` and the `_signed` functions were added
 in version 0.2.0 of the `beo-mozart` crate. The render delay is always 0: the
 XMPP session code never reads a value from the speaker, and the render-delay

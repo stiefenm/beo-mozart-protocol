@@ -210,19 +210,71 @@ its first 3,460 RTP payloads are all different, whereas silence during the pause
 is one payload repeated 1,625 times, so audio frames begin with the first RTP
 packet.
 
-- **With silence preroll (library):** The beo-stream tool sends silence RTP
-  frames before the audio (default 2000 ms, `--preroll-ms`). Live tests on a
+- **With silence preroll (library):** The library's `Session` and the beo-stream
+  tool send silence RTP frames before the audio (default 3000 ms:
+  `SessionConfig::preroll_secs` 3.0 s, `--preroll-ms 3000`). Live tests on a
   Beosound Level (2026-11-30 and 2026-12-01, firmware not recorded, judged by ear
-  and on 2026-11-30 also with a microphone level trace): with the default or a
-  3 s preroll the audio started cleanly after an idle gap, including mono, stereo
-  and piped streams on 2026-12-01.
+  and on 2026-11-30 also with a microphone level trace): with a 2 s preroll
+  (the beo-stream default then) or a 3 s preroll the audio started cleanly
+  after an idle gap, including mono, stereo and piped streams on 2026-12-01.
 
 - **Without preroll (library):** The same Level on 2026-11-30: the first stream
   after an idle gap chopped for about 1-1.5 s at the start (about six dropouts of
   roughly 30 ms each), while back-to-back streams were clean.
 
-- **How long a preroll must be** is not established: the dated tests cover 2 s
-  and 3 s only (see Open Questions).
+- **How short a preroll can be (live test, 2026-12-15):** one Beosound Emerge
+  2738 and one Beosound Level 6476, firmware 6.5.0.26, in one room, each on and
+  idle before a run. The runs went through the library's `Session` (the
+  `session` example) with the waits it ships with. Each run played a 4000 Hz
+  tone at speaker volume 30 and was recorded with a microphone. The preroll was
+  stepped down from 2000 ms through 1000, 500, 250 and 0 ms, 3 runs per value,
+  until a value had an unclean run; then the value halfway to the last clean
+  one was tried (1500 ms, 370 ms). The smallest value without an unclean run
+  was then run 5 more times, and when one of those was unclean (the Emerge at
+  1500 ms) the next clean value above it was run 5 more times instead.
+
+  | Start | Emerge | Level | Documented minimum (the larger of the two) |
+  |-------|--------|-------|--------------------------------------------|
+  | Right after the session is set up (`run`, `run_with_source`, or `start()` right after `prepare()`) | 2000 ms | 1500 ms | 2000 ms |
+  | Prepared session, `start()` 30 s after `prepare()` returned | 370 ms | 0 ms | 370 ms |
+
+  Each of the four values had 8 clean runs of 8. Below them, for the first
+  kind of start the Emerge had 1 unclean run of 8 at 1500 ms and 1 of 3 at
+  1000 ms, and the Level 1 of 3 at 1000 ms; for the prepared start the Emerge
+  had 1 of 3 at 250 ms. Lower values were not run for the first kind of
+  start. The Level's prepared start was clean at every value down to 0.
+
+  *What counted as a clean start.* A run was clean when from 5 s to 15 s after
+  the tone became audible no 20 ms window of the recording was more than 10 dB
+  under the tone's level and the 0.5 s moving median was never more than 6 dB
+  under it, the capture showed no gap in the RTP that was sent (largest spacing
+  11.3 to 12.0 ms), and the run completed. A level drop in the first 5 s of the
+  tone does not make a run unclean under this rule. The rule was defined on
+  the same day after an earlier series of runs, and it was chosen as the one
+  that counts after these runs had been made. The rule that had been fixed
+  before the runs checks 0.8 s to 5 s after a marker that is placed 4 s into the
+  content and heard as three short gaps, with the same thresholds. Under that rule the step-down was finished only for the
+  Emerge's first kind of start (2000 ms) and the Level's prepared start (0 ms);
+  for the other two it was not run to the end, so it gives no minimum for both
+  speakers. The two rules disagreed on 2 of the 73 valid runs.
+
+  *Limits.* One unit per model, one firmware, one room, one day. No run
+  started from network standby (the first run of each speaker found it in
+  network standby and woke it 30 s before the run), and no hold other than 30 s
+  was tried. Both
+  documented minima are the Emerge's. In one listening run per speaker and
+  kind of start at these four values (same day, volume 25) a listener first
+  reported a short stutter about 2 s into the tone in all four (later put at
+  2 to 4 s after the tone became audible), and called all four clean once told
+  that the test tone has three short gaps there on purpose. The recordings of the two Emerge listening runs show level drops
+  6.5 s and later after the tone began, which the rule counts as unclean;
+  whether the speaker's output dropped or only the level at the microphone is
+  not established.
+
+  *The default.* 3000 ms is the next value above 2000 ms in the list of values
+  (0, 250, 500, 1000, 2000, 3000 ms and on in steps of 1000 ms to 8000 ms), and it is used
+  for both kinds of start. To start sooner, set `SessionConfig::preroll_secs` or
+  `beo-stream --preroll-ms` to a smaller value.
 
 > **Recommended:** Before taking over as PTP grandmaster, observe the current
 > grandmaster's Sync on 224.0.0.107:3319, from any source, and start the bridge
@@ -362,11 +414,25 @@ packet, the SPTP clock agrees with it, and the idle PTP grandmaster clock is
 epoch is the leader's uptime in seconds since boot is not established.
 
 **Q: How long must a silence preroll be?**
-Preroll bounds of 5 s minimum and 10 s recommended, and an audio delay of 10-25 s
-without preroll, were stated earlier on this page without a capture or dated
-test behind them. The dated tests found a clean start with 2 s and 3 s, and a
-chopped start of 1-1.5 s without preroll. Whether the active idle PTP shortens
-convergence is not known either.
+For one Beosound Emerge 2738 and one Beosound Level 6476 (firmware 6.5.0.26,
+live test of 2026-12-15) the smallest preroll with 8 clean starts of 8 was
+2000 ms (Emerge) and 1500 ms (Level) for a start right after the session is
+set up, and 370 ms (Emerge) and 0 ms (Level) for a prepared session started
+30 s after it was prepared; the default is 3000 ms (see
+[Convergence Behavior](#convergence-behavior)). Still open: other models and
+firmware and other units of these two models; a start from network standby
+(no microphone run started there); a hold other than 30 s; and why the Emerge
+needs more than the Level. The minima also depend on which rule for a clean
+start counts: the rule that had been fixed before the runs gave a minimum for
+only two of the four cases. Whether a negative playout lead can stand in for
+part of the preroll is open too: on the Level a lead of -250 and -500 ms moved
+the audible start earlier by its magnitude in a prepared start, on the Emerge
+the one run could not be judged
+([rtp-bede.md, Render Delay Compensation](rtp-bede.md#render-delay-compensation)).
+Preroll bounds of 5 s minimum and 10 s recommended, and an audio delay of
+10-25 s without preroll, were stated earlier on this page without a capture or
+dated test behind them. Whether the active idle PTP shortens convergence is
+not known either.
 
 **Q: Does starting the bridge clock at a different epoch break audio?**
 The recommendation to adopt the grandmaster's epoch rests on sessions that worked

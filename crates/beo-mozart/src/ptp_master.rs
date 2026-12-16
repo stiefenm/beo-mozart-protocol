@@ -567,6 +567,13 @@ pub async fn run_ptp_master(
 /// Length guard: any received datagram shorter than 44 bytes is
 /// discarded with `continue` before any header field is accessed.
 ///
+/// ## Logging
+///
+/// The per-packet lines (`PTP Sync+FU`, `PTP Announce`, `PTP Delay_Resp`) are
+/// logged at `debug` level, every packet, none at `info`; `PTP Master: listening`
+/// stays at `info`. A [`Session`][crate::session::Session] adds one
+/// `clock liveness` info line every 10 minutes with the packet totals.
+///
 /// ## I/O errors
 ///
 /// A failed send or receive is logged and skipped, so one failed unicast send does
@@ -580,8 +587,285 @@ pub async fn run_ptp_master_on(
     speaker_ip: String,
     clock: std::sync::Arc<crate::clock::BridgeClock>,
 ) -> Result<(), crate::BeoMozartError> {
-    use std::time::Duration;
+    run_ptp_master_hooked(sockets, speaker_ip, clock, PtpMasterHooks::default()).await
+}
+
+/// Length of the wait a session start used to take after it spawned the PTP
+/// master, 2 s.
+///
+/// Test and tool plumbing, not API. A session start does not wait there any
+/// more (see [`BmcaWait`]). The constant is the cap of
+/// [`BmcaWait::UntilTargetDelayReq`] and the length of the fixed variant of the
+/// A/B switch, so either variant is never slower than the old fixed wait.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+pub const BMCA_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How a session start waits after it spawned the PTP master, before the SPTP
+/// responder and the XMPP session start.
+///
+/// Test and tool plumbing, not API: the variants exist for A/B runs of the
+/// session start. A session runs [`BmcaWait::Zero`]. In the live A/B of
+/// 2026-12-15 (Beosound Emerge 2738 and Beosound Level 6476, firmware 6.5.0.26;
+/// docs/session-flow.md, section 18) the 6 starts without the wait and the 12
+/// with one were all judged clean by a microphone recording, and without the
+/// wait the session-request came about 3 s earlier. The numbers, and what the
+/// result rests on, are at `WaitVariants::default` in the `session` module.
+///
+/// [`BmcaWait::default`] is the event variant,
+/// [`BmcaWait::UntilTargetDelayReq`] with [`BMCA_WAIT_CAP`] as its cap. It is
+/// what the text `bmca=event` selects, not what a session runs.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BmcaWait {
+    /// Sleep for the given time, whatever the speaker does (2 s was the
+    /// behaviour before the live A/B).
+    Fixed(std::time::Duration),
+    /// End on the first PTP Delay_Req from the target speaker's IP, or at `cap`.
+    ///
+    /// In the live runs of 2026-12-15 this variant ran to its 2 s cap in 12 of
+    /// 12 runs: the target's first Delay_Req came 2.0 to 2.1 s (Emerge) and, in
+    /// most runs, about 4 s or about 6 s (Level) after the grandmaster
+    /// observation.
+    UntilTargetDelayReq {
+        /// Longest time to wait for the Delay_Req.
+        cap: std::time::Duration,
+    },
+    /// Do not wait (what a session start runs).
+    Zero,
+}
+
+#[cfg(feature = "tokio")]
+impl Default for BmcaWait {
+    fn default() -> Self {
+        BmcaWait::UntilTargetDelayReq { cap: BMCA_WAIT_CAP }
+    }
+}
+
+/// What ended a [`BmcaWait`], as [`await_bmca`] reports it.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BmcaWaitEnd {
+    /// The target speaker's first Delay_Req arrived (possibly before the wait began).
+    Event,
+    /// The cap was reached without a Delay_Req from the target speaker.
+    Cap,
+    /// The variant does not wait ([`BmcaWait::Zero`]).
+    Skipped,
+    /// The fixed sleep of [`BmcaWait::Fixed`] elapsed.
+    Fixed,
+}
+
+/// Optional hooks of [`run_ptp_master_hooked`].
+///
+/// Test and tool plumbing, not API. Not `#[non_exhaustive]`: callers
+/// write `PtpMasterHooks { field: .., ..Default::default() }`, so a field can be
+/// added later without breaking them.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+#[derive(Debug, Default)]
+pub struct PtpMasterHooks {
+    /// Set to `true` (held state, not an edge) on the first Delay_Req whose
+    /// source IP is the target speaker's IP.
+    pub target_delay_req: Option<tokio::sync::watch::Sender<bool>>,
+    /// Receives [`crate::timing::TimingMark::FirstTargetDelayReq`] on that
+    /// Delay_Req (first write wins).
+    pub timeline: Option<std::sync::Arc<crate::timing::SessionTimeline>>,
+    /// Counts the Sync+Follow_Up pairs, Announces and Delay_Resps the master
+    /// sends, for the liveness line of [`run_clock_summary`].
+    pub stats: Option<std::sync::Arc<ClockStats>>,
+}
+
+/// Packet counters of the two clock tasks (PTP master and SPTP responder), shared
+/// through an `Arc` so one task ([`run_clock_summary`]) can report both.
+///
+/// Test and tool plumbing, not API. The counters only grow; they are
+/// relaxed atomics because they feed a log line, nothing else.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+#[derive(Debug, Default)]
+pub struct ClockStats {
+    sync: std::sync::atomic::AtomicU64,
+    announce: std::sync::atomic::AtomicU64,
+    delay_resp: std::sync::atomic::AtomicU64,
+    sptp_requests: std::sync::atomic::AtomicU64,
+}
+
+/// A reading of [`ClockStats`]: totals since the stats were created.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClockCounts {
+    /// Sync+Follow_Up pairs sent by the PTP master.
+    pub sync: u64,
+    /// Announce messages sent by the PTP master.
+    pub announce: u64,
+    /// Delay_Resp messages sent by the PTP master.
+    pub delay_resp: u64,
+    /// Delay_Req messages the SPTP responder accepted (and answered).
+    pub sptp_requests: u64,
+}
+
+#[cfg(feature = "tokio")]
+impl ClockStats {
+    /// Read all four counters.
+    pub fn snapshot(&self) -> ClockCounts {
+        use std::sync::atomic::Ordering::Relaxed;
+        ClockCounts {
+            sync: self.sync.load(Relaxed),
+            announce: self.announce.load(Relaxed),
+            delay_resp: self.delay_resp.load(Relaxed),
+            sptp_requests: self.sptp_requests.load(Relaxed),
+        }
+    }
+
+    pub(crate) fn count_sync(&self) {
+        self.sync.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_announce(&self) {
+        self.announce
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_delay_resp(&self) {
+        self.delay_resp
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn count_sptp_request(&self) {
+        self.sptp_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Period of the `clock liveness` info line: 600 s.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+pub const CLOCK_SUMMARY_PERIOD: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Log one `clock liveness:` info line every `period`, first at `period` after
+/// the call (never at start), and never return.
+///
+/// The per-packet PTP and SPTP lines are at debug level; this line is the
+/// liveness signal at info. It carries the four totals of `stats` and their
+/// increase since the previous line, counts only, no address or identifier.
+/// Spawn it and keep the abort handle, so it ends with the session. Test and
+/// tool plumbing, not API.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+pub async fn run_clock_summary(stats: std::sync::Arc<ClockStats>, period: std::time::Duration) {
+    let start = tokio::time::Instant::now() + period;
+    let mut ticker = tokio::time::interval_at(start, period);
+    // A late tick must not be followed by a burst of catch-up lines.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last = ClockCounts::default();
+    let mut last_at = tokio::time::Instant::now();
+    loop {
+        ticker.tick().await;
+        let now = tokio::time::Instant::now();
+        let cur = stats.snapshot();
+        tracing::info!(
+            "clock liveness: sync={} announce={} delay_resp={} sptp_requests={} \
+             (last {} s: sync +{} announce +{} delay_resp +{} sptp_requests +{})",
+            cur.sync,
+            cur.announce,
+            cur.delay_resp,
+            cur.sptp_requests,
+            now.duration_since(last_at).as_secs(),
+            cur.sync - last.sync,
+            cur.announce - last.announce,
+            cur.delay_resp - last.delay_resp,
+            cur.sptp_requests - last.sptp_requests,
+        );
+        last = cur;
+        last_at = now;
+    }
+}
+
+/// Wait after the PTP master was spawned, as `wait` says.
+///
+/// Shared by [`crate::session::Session`] and `beo-stream`, so that their timing
+/// matches. With [`BmcaWait::Zero`], which both run unless an A/B variant is
+/// chosen, it returns at once. `target_delay_req` is the receiving end of
+/// [`PtpMasterHooks::target_delay_req`]. The value is held state: a Delay_Req that
+/// arrived before this call ends the wait at once. Only a PTP Delay_Req can end
+/// the event variant, not an SPTP request: in the 20 timed runs of 2026-12-09
+/// (docs/session-flow.md, section 18) the speaker's first SPTP request came
+/// after its session-request. Test and tool plumbing, not API. The event variant
+/// never lasts longer than its cap ([`BMCA_WAIT_CAP`] in the A/B switch).
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+pub async fn await_bmca(
+    wait: BmcaWait,
+    mut target_delay_req: tokio::sync::watch::Receiver<bool>,
+) -> BmcaWaitEnd {
     use tracing::info;
+
+    match wait {
+        BmcaWait::Zero => {
+            info!("BMCA wait skipped (zero)");
+            BmcaWaitEnd::Skipped
+        }
+        BmcaWait::Fixed(d) => {
+            tokio::time::sleep(d).await;
+            BmcaWaitEnd::Fixed
+        }
+        BmcaWait::UntilTargetDelayReq { cap } => {
+            let began = tokio::time::Instant::now();
+            // `Ok(Ok(_))` is the event, `Ok(Err(_))` a master that ended (its
+            // sender was dropped) and `Err(_)` the cap. The borrow guard of the
+            // watch value is dropped inside the closure, before any later await.
+            let outcome = tokio::time::timeout(cap, target_delay_req.wait_for(|v| *v))
+                .await
+                .map(|r| r.is_ok());
+            match outcome {
+                Ok(true) => {
+                    info!(
+                        "BMCA wait ended on the target speaker's first Delay_Req after {} ms",
+                        began.elapsed().as_millis()
+                    );
+                    BmcaWaitEnd::Event
+                }
+                Ok(false) => {
+                    info!(
+                        "BMCA wait ended: the PTP master stopped before the target speaker's Delay_Req"
+                    );
+                    BmcaWaitEnd::Cap
+                }
+                Err(_) => {
+                    info!(
+                        "BMCA wait reached its {:?} cap without a Delay_Req from the target speaker",
+                        cap
+                    );
+                    BmcaWaitEnd::Cap
+                }
+            }
+        }
+    }
+}
+
+/// [`run_ptp_master_on`] with [`PtpMasterHooks`].
+///
+/// Test and tool plumbing, not API. With the target Delay_Req hooks it
+/// reports the first Delay_Req whose source IP is `speaker_ip`; a Delay_Req from
+/// any other address never counts (in the timed runs of 2026-12-09 with the
+/// Beosound Level as the target, the other speaker, the previous grandmaster,
+/// sent its Delay_Req to us before the Level did). A `speaker_ip` that is not an
+/// IP address never matches.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+pub async fn run_ptp_master_hooked(
+    sockets: PtpSockets,
+    speaker_ip: String,
+    clock: std::sync::Arc<crate::clock::BridgeClock>,
+    hooks: PtpMasterHooks,
+) -> Result<(), crate::BeoMozartError> {
+    use std::time::Duration;
+    use tracing::{debug, info};
+
+    let target_ip = speaker_ip.parse::<std::net::IpAddr>().ok();
 
     let PtpSockets {
         event: sock,
@@ -600,7 +884,6 @@ pub async fn run_ptp_master_on(
 
     let mut sync_seq: u16 = 0;
     let mut announce_seq: u16 = 0;
-    let mut delay_count: u64 = 0;
 
     let mut sends = IoErrorStreak::new("PTP send", MAX_CONSECUTIVE_CLOCK_IO_ERRORS);
     let mut recvs = IoErrorStreak::new("PTP receive", MAX_CONSECUTIVE_CLOCK_IO_ERRORS);
@@ -623,15 +906,16 @@ pub async fn run_ptp_master_on(
                 send_tolerant(&sock_resp, &fu_msg, &speaker_general, &mut sends).await?;
 
                 sync_seq = sync_seq.wrapping_add(1);
-                if sync_seq <= 3 || sync_seq.is_multiple_of(30) {
-                    info!(
-                        "PTP Sync+FU #{}: {:.3}s -> {}+{}",
-                        sync_seq,
-                        ts as f64 / 1e9,
-                        PTP_MULTICAST,
-                        speaker_ip
-                    );
+                if let Some(st) = &hooks.stats {
+                    st.count_sync();
                 }
+                debug!(
+                    "PTP Sync+FU #{}: {:.3}s -> {}+{}",
+                    sync_seq,
+                    ts as f64 / 1e9,
+                    PTP_MULTICAST,
+                    speaker_ip
+                );
             }
             _ = announce_interval.tick() => {
                 let ts = clock.get_ptp_ns();
@@ -639,9 +923,10 @@ pub async fn run_ptp_master_on(
                 // Announce goes to general port 3320 (verified from native B&O capture).
                 send_tolerant(&sock_resp, &announce_msg, &mcast_general, &mut sends).await?;
                 announce_seq = announce_seq.wrapping_add(1);
-                if announce_seq <= 2 || announce_seq.is_multiple_of(15) {
-                    info!("PTP Announce #{} -> {}", announce_seq, PTP_MULTICAST);
+                if let Some(st) = &hooks.stats {
+                    st.count_announce();
                 }
+                debug!("PTP Announce #{} -> {}", announce_seq, PTP_MULTICAST);
             }
             result = sock.recv_from(&mut buf) => {
                 let (n, addr) = match result {
@@ -669,12 +954,17 @@ pub async fn run_ptp_master_on(
                     let ts = clock.get_ptp_ns();
                     let resp = build_ptp_delay_resp(req_seq, ts, &req_clock_id, 1);
                     send_tolerant(&sock_resp, &resp, (addr.ip(), PTP_GENERAL_PORT), &mut sends).await?;
-                    delay_count += 1;
-                    if delay_count <= 3 || delay_count.is_multiple_of(30) {
-                        info!(
-                            "PTP Delay_Resp #{}: seq={} -> {}",
-                            delay_count, req_seq, addr.ip()
-                        );
+                    if let Some(st) = &hooks.stats {
+                        st.count_delay_resp();
+                    }
+                    debug!("PTP Delay_Resp: seq={} -> {}", req_seq, addr.ip());
+                    if target_ip == Some(addr.ip()) {
+                        if let Some(t) = &hooks.timeline {
+                            t.mark(crate::timing::TimingMark::FirstTargetDelayReq);
+                        }
+                        if let Some(tx) = &hooks.target_delay_req {
+                            tx.send_replace(true);
+                        }
                     }
                 }
             }
@@ -1200,6 +1490,485 @@ mod tests {
             matches!(res, Ok(None)),
             "timeout must be Ok(None), got {res:?}"
         );
+    }
+
+    // ── BMCA wait and the target Delay_Req signal (tokio) ─────────────────
+
+    /// A 44-byte PTP Delay_Req (message type 1) with a recognisable clock id.
+    #[cfg(feature = "tokio")]
+    fn delay_req_buf(seq: u16) -> [u8; 44] {
+        let mut b = [0u8; 44];
+        b[0] = 0x01;
+        b[1] = 0x02;
+        b[20..28].copy_from_slice(&[0xAA; 8]);
+        b[30..32].copy_from_slice(&seq.to_be_bytes());
+        b
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn test_await_bmca_event_ends_at_the_signal() {
+        use std::time::Duration;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let began = tokio::time::Instant::now();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tx.send_replace(true);
+            tx
+        });
+        let end = await_bmca(BmcaWait::default(), rx).await;
+        assert_eq!(end, BmcaWaitEnd::Event);
+        assert_eq!(began.elapsed(), Duration::from_millis(500));
+        let _tx = sender.await.unwrap();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_master_signals_target_delay_req() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sockets = PtpSockets::bind_with(0, false).await.expect("bind");
+        let port = sockets.event_port();
+        let clock = Arc::new(crate::clock::BridgeClock::new(DEFAULT_EPOCH_NS));
+        let timeline = Arc::new(crate::timing::SessionTimeline::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let hooks = PtpMasterHooks {
+            target_delay_req: Some(tx),
+            timeline: Some(timeline.clone()),
+            ..Default::default()
+        };
+        let master = tokio::spawn(run_ptp_master_hooked(
+            sockets,
+            "127.0.0.1".to_string(),
+            clock,
+            hooks,
+        ));
+        assert!(!*rx.borrow(), "no signal before a Delay_Req");
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&delay_req_buf(7), ("127.0.0.1", port))
+            .expect("send");
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|v| *v))
+            .await
+            .expect("the signal must be set")
+            .expect("the master still holds the sender");
+        assert!(
+            timeline
+                .get(crate::timing::TimingMark::FirstTargetDelayReq)
+                .is_some(),
+            "first_target_delay_req must be marked"
+        );
+        master.abort();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn test_await_bmca_cap_ends_the_wait_at_the_cap() {
+        use std::time::Duration;
+        // The sender stays alive and silent: only the cap can end the wait.
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let began = tokio::time::Instant::now();
+        let end = await_bmca(BmcaWait::UntilTargetDelayReq { cap: BMCA_WAIT_CAP }, rx).await;
+        assert_eq!(end, BmcaWaitEnd::Cap);
+        assert_eq!(began.elapsed(), Duration::from_secs(2));
+        assert_eq!(BMCA_WAIT_CAP, Duration::from_secs(2));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn test_await_bmca_signal_before_the_wait_ends_it_at_once() {
+        // Held state, not an edge: the Delay_Req came before the wait began.
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let began = tokio::time::Instant::now();
+        let end = await_bmca(BmcaWait::default(), rx).await;
+        assert_eq!(end, BmcaWaitEnd::Event);
+        assert_eq!(began.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn test_await_bmca_zero_skips_at_once() {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let began = tokio::time::Instant::now();
+        assert_eq!(await_bmca(BmcaWait::Zero, rx).await, BmcaWaitEnd::Skipped);
+        assert_eq!(began.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn test_await_bmca_fixed_sleeps_even_when_the_signal_is_set() {
+        use std::time::Duration;
+        let (_tx, rx) = tokio::sync::watch::channel(true);
+        let began = tokio::time::Instant::now();
+        let end = await_bmca(BmcaWait::Fixed(Duration::from_secs(2)), rx).await;
+        assert_eq!(end, BmcaWaitEnd::Fixed);
+        assert_eq!(began.elapsed(), Duration::from_secs(2));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn test_await_bmca_ends_when_the_master_is_gone() {
+        // A dropped sender (the master task ended) must not hold the start
+        // for the whole cap; the supervisor reports the dead clock task.
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        let began = tokio::time::Instant::now();
+        let end = await_bmca(BmcaWait::default(), rx).await;
+        assert_eq!(end, BmcaWaitEnd::Cap);
+        assert_eq!(began.elapsed(), std::time::Duration::ZERO);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_master_target_delay_req_ignores_other_source() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sockets = PtpSockets::bind_with(0, false).await.expect("bind");
+        let port = sockets.event_port();
+        let clock = Arc::new(crate::clock::BridgeClock::new(DEFAULT_EPOCH_NS));
+        let timeline = Arc::new(crate::timing::SessionTimeline::new());
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let hooks = PtpMasterHooks {
+            target_delay_req: Some(tx),
+            timeline: Some(timeline.clone()),
+            ..Default::default()
+        };
+        // The target is 127.0.0.2; the Delay_Req comes from 127.0.0.1.
+        let master = tokio::spawn(run_ptp_master_hooked(
+            sockets,
+            "127.0.0.2".to_string(),
+            clock,
+            hooks,
+        ));
+
+        let foreign = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind foreign sender");
+        foreign
+            .send_to(&delay_req_buf(1), ("127.0.0.1", port))
+            .expect("send");
+        // The master answers every Delay_Req; give it time to handle this one.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!*rx.borrow(), "a foreign Delay_Req must not set the signal");
+        assert!(
+            timeline
+                .get(crate::timing::TimingMark::FirstTargetDelayReq)
+                .is_none(),
+            "a foreign Delay_Req must not mark first_target_delay_req"
+        );
+
+        // Control: the same master does react to the target's own address, so the
+        // silence above is the source check and not a dead master.
+        if let Ok(target) = std::net::UdpSocket::bind("127.0.0.2:0") {
+            target
+                .send_to(&delay_req_buf(2), ("127.0.0.1", port))
+                .expect("send");
+            tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|v| *v))
+                .await
+                .expect("the target's Delay_Req must set the signal")
+                .expect("the master still holds the sender");
+            assert!(timeline
+                .get(crate::timing::TimingMark::FirstTargetDelayReq)
+                .is_some());
+        }
+        master.abort();
+    }
+
+    // --- ClockStats and the clock liveness line ---
+
+    /// A `tracing_subscriber` writer that collects the log text, so a test can
+    /// assert what a level lets through.
+    #[cfg(feature = "tokio")]
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "tokio")]
+    impl LogCapture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+
+        /// Install a subscriber for `max_level` on this thread until the guard drops.
+        fn install(&self, max_level: tracing::Level) -> tracing::subscriber::DefaultGuard {
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(self.clone())
+                .with_ansi(false)
+                .with_max_level(max_level)
+                .finish();
+            tracing::subscriber::set_default(subscriber)
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn clock_summary_logs_one_line_at_600s_with_totals_and_increase() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let capture = LogCapture::default();
+        let _guard = capture.install(tracing::Level::INFO);
+        let stats = Arc::new(ClockStats::default());
+        for _ in 0..5 {
+            stats.count_sync();
+        }
+        for _ in 0..2 {
+            stats.count_announce();
+        }
+        stats.count_delay_resp();
+        stats.count_sptp_request();
+        stats.count_sptp_request();
+        stats.count_sptp_request();
+
+        let task = tokio::spawn(run_clock_summary(Arc::clone(&stats), CLOCK_SUMMARY_PERIOD));
+        // Let the task create its timer before the clock moves.
+        tokio::task::yield_now().await;
+        assert_eq!(CLOCK_SUMMARY_PERIOD, Duration::from_secs(600));
+
+        tokio::time::advance(Duration::from_secs(599)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !capture.text().contains("clock liveness:"),
+            "no line before 600 s, got: {}",
+            capture.text()
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        let first = capture.text();
+        assert_eq!(first.matches("clock liveness:").count(), 1, "{first}");
+        assert!(
+            first.contains(
+                "sync=5 announce=2 delay_resp=1 sptp_requests=3 \
+                 (last 600 s: sync +5 announce +2 delay_resp +1 sptp_requests +3)"
+            ),
+            "{first}"
+        );
+
+        // The second line carries the increase since the first one.
+        stats.count_sync();
+        stats.count_sync();
+        stats.count_sptp_request();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        tokio::task::yield_now().await;
+        let both = capture.text();
+        assert_eq!(both.matches("clock liveness:").count(), 2, "{both}");
+        assert!(
+            both.contains(
+                "sync=7 announce=2 delay_resp=1 sptp_requests=4 \
+                 (last 600 s: sync +2 announce +0 delay_resp +0 sptp_requests +1)"
+            ),
+            "{both}"
+        );
+        task.abort();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn clock_stats_master_counts_sync_announce_and_delay_resp() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sockets = PtpSockets::bind_with(0, false).await.expect("bind");
+        let port = sockets.event_port();
+        let clock = Arc::new(crate::clock::BridgeClock::new(DEFAULT_EPOCH_NS));
+        let stats = Arc::new(ClockStats::default());
+        let hooks = PtpMasterHooks {
+            stats: Some(Arc::clone(&stats)),
+            ..Default::default()
+        };
+        let master = tokio::spawn(run_ptp_master_hooked(
+            sockets,
+            "127.0.0.1".to_string(),
+            clock,
+            hooks,
+        ));
+
+        // Both intervals tick at once, so one Sync pair and one Announce are due.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            let c = stats.snapshot();
+            if c.sync >= 1 && c.announce >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "sync and announce must count within 1.5 s, got {c:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(stats.snapshot().delay_resp, 0, "no Delay_Req sent yet");
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        sender
+            .send_to(&delay_req_buf(3), ("127.0.0.1", port))
+            .expect("send");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while stats.snapshot().delay_resp == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "one Delay_Req must raise delay_resp"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(stats.snapshot().delay_resp, 1);
+        master.abort();
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn clock_stats_sptp_counts_accepted_requests_only() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let socket = crate::sptp::bind_sptp_socket_on(0).await.expect("bind");
+        let port = socket.local_addr().expect("addr").port();
+        let clock = Arc::new(crate::clock::BridgeClock::new(DEFAULT_EPOCH_NS));
+        let stats = Arc::new(ClockStats::default());
+        let responder = tokio::spawn(crate::sptp::run_sptp_responder_hooked(
+            socket,
+            clock,
+            None,
+            Some(Arc::clone(&stats)),
+        ));
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        // Too short, and a wrong message type: neither is counted.
+        sender
+            .send_to(&[0x01; 10], ("127.0.0.1", port))
+            .expect("send short");
+        let mut wrong_type = delay_req_buf(1);
+        wrong_type[0] = 0x02;
+        sender
+            .send_to(&wrong_type, ("127.0.0.1", port))
+            .expect("send wrong type");
+        // The accepted request arrives after both on the same socket, so the
+        // responder has handled them when this one is counted.
+        sender
+            .send_to(&delay_req_buf(2), ("127.0.0.1", port))
+            .expect("send");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while stats.snapshot().sptp_requests == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the accepted Delay_Req must be counted"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            stats.snapshot().sptp_requests,
+            1,
+            "a short datagram and a wrong type must not count"
+        );
+        responder.abort();
+    }
+
+    /// Run a real master and a real SPTP responder on loopback for about 1.6 s:
+    /// at least two Syncs, one Announce, `requests` Delay_Req to each, and return
+    /// what `capture` collected.
+    #[cfg(feature = "tokio")]
+    async fn clock_stats_log_scenario(requests: u16, capture: &LogCapture) -> String {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sockets = PtpSockets::bind_with(0, false).await.expect("bind ptp");
+        let ptp_port = sockets.event_port();
+        let sptp_socket = crate::sptp::bind_sptp_socket_on(0)
+            .await
+            .expect("bind sptp");
+        let sptp_port = sptp_socket.local_addr().expect("addr").port();
+        let clock = Arc::new(crate::clock::BridgeClock::new(DEFAULT_EPOCH_NS));
+        let master = tokio::spawn(run_ptp_master_on(
+            sockets,
+            "127.0.0.1".to_string(),
+            Arc::clone(&clock),
+        ));
+        let responder = tokio::spawn(crate::sptp::run_sptp_responder_on(sptp_socket, clock));
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind sender");
+        for seq in 0..requests {
+            sender
+                .send_to(&delay_req_buf(seq), ("127.0.0.1", ptp_port))
+                .expect("send ptp");
+            sender
+                .send_to(&delay_req_buf(seq), ("127.0.0.1", sptp_port))
+                .expect("send sptp");
+        }
+        // The Sync interval is 1 s and ticks at once: 1.3 s covers two Syncs.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        master.abort();
+        responder.abort();
+        capture.text()
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn clock_stats_log_levels_per_packet_lines_are_debug_only() {
+        const PER_PACKET: [&str; 4] =
+            ["PTP Sync+FU", "PTP Announce", "PTP Delay_Resp", "SPTP: req"];
+
+        // At info no per-packet success line is written, and the two listening
+        // lines stay at info.
+        let info = LogCapture::default();
+        let text = {
+            let _guard = info.install(tracing::Level::INFO);
+            clock_stats_log_scenario(5, &info).await
+        };
+        for what in PER_PACKET {
+            assert!(
+                !text.contains(what),
+                "{what:?} must not be logged at info, got:\n{text}"
+            );
+        }
+        assert!(text.contains("PTP Master: listening"), "{text}");
+        assert!(text.contains("SPTP: responder listening"), "{text}");
+
+        // At debug every packet is logged, not only the first three.
+        let debug = LogCapture::default();
+        let text = {
+            let _guard = debug.install(tracing::Level::DEBUG);
+            clock_stats_log_scenario(5, &debug).await
+        };
+        let count = |what: &str| text.lines().filter(|l| l.contains(what)).count();
+        assert!(count("PTP Sync+FU") >= 2, "two Syncs sent:\n{text}");
+        assert!(count("PTP Announce") >= 1, "one Announce sent:\n{text}");
+        assert_eq!(
+            count("PTP Delay_Resp"),
+            5,
+            "every Delay_Req answered:\n{text}"
+        );
+        assert_eq!(count("SPTP: req"), 5, "every SPTP request logged:\n{text}");
+        for line in text
+            .lines()
+            .filter(|l| PER_PACKET.iter().any(|w| l.contains(w)))
+        {
+            assert!(
+                line.contains("DEBUG"),
+                "per-packet line not at debug: {line}"
+            );
+        }
     }
 
     // --- PtpSyncInfo::epoch_ns and header validation ---

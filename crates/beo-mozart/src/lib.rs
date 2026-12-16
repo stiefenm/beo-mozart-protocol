@@ -18,6 +18,7 @@
 //! - [`mdns`] — mDNS service advertisement and discovery
 //! - [`heartbeat`] — One-byte TCP heartbeat stream on port 1234 (purpose undetermined)
 //! - [`session`] — Session orchestrator coordinating all protocol modules
+//! - [`timing`] — `SessionTimeline`: first-write-wins marks of the session-start steps (std only)
 //!
 //! ## Feature flags
 //!
@@ -25,6 +26,7 @@
 //! |---------|---------|-------------|
 //! | `codec-lc3plus` | yes | Builds the `liblc3-sys` FFI crate (a C build of google/liblc3 with LC3plus; needs a C compiler) and enables the `codec` module: `Lc3PlusEncoder` (mono) and `Lc3PlusStereoEncoder` (312-byte stereo payload). If you bring your own encoder, set `default-features = false`. |
 //! | `tokio` | no | Enables async `run_*` networking functions (requires tokio runtime) |
+//! | `watcher` | no | Requires `tokio`. Adds tokio-tungstenite, futures-util and serde_json and compiles in the opt-in playback-state watcher, which a session switches on per session. Without it the crate gains no new dependency. |
 //! | `pcap-tests` | no | Enables pcap + etherparse for pcap replay integration tests |
 //!
 //! ## Getting started
@@ -35,7 +37,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.1", default-features = false, features = ["tokio"] }
+//! beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.3.0", default-features = false, features = ["tokio"] }
 //! ```
 //!
 //! `session::SessionConfig` is `#[non_exhaustive]`, so build it with
@@ -48,14 +50,101 @@
 //! samples; add `"codec-lc3plus"` to `features` to use it, or produce the frames
 //! with your own LC3plus encoder.
 //!
+//! ## Prepare, events and stop
+//!
+//! `Session::run_with_source` does everything in one call. To separate the setup
+//! from the first audio, to watch what the speaker does and to end the session
+//! from another task, use `Session::prepare`:
+//!
+//! - `prepare()` runs the session steps up to the speaker's `session-request`
+//!   and returns a `PreparedSession` and a `SessionEvents` receiver. No RTP
+//!   packet is sent yet, and the library puts no timeout on the prepared
+//!   session.
+//! - `PreparedSession::handle()` returns a cloneable `SessionHandle`;
+//!   `SessionHandle::stop()` ends the session from any task.
+//! - `PreparedSession::start(source)` sends the audio and returns the
+//!   `EndReason` when the session ends.
+//! - The event receiver is a bounded channel of 64. `SessionEvent::Ended` is
+//!   always the last event and the channel closes after it. Events are
+//!   advisory: a pause by the speaker never ends the session. Dropping the
+//!   `PreparedSession` or the `start()` future means stop, best effort.
+//! - `PausedBySpeaker`, `ResumedBySpeaker` and the end reasons `Standby` and
+//!   `SourceSwitch` need the opt-in watcher: the crate feature `watcher` plus
+//!   `SessionConfig::watch_playback`. Without the feature, `prepare()` returns
+//!   an `InvalidInput` error when `watch_playback` is set.
+//!
+//! ```rust,no_run
+//! # #[cfg(feature = "tokio")]
+//! # async fn example() -> Result<(), beo_mozart::BeoMozartError> {
+//! use beo_mozart::rtp_bede::SILENCE_FRAME;
+//! use beo_mozart::session::{EndReason, Session, SessionConfig, SessionEvent};
+//!
+//! let mut config = SessionConfig::new(
+//!     "192.168.1.20",
+//!     "my-bridge",
+//!     "2738.0000001.87654321@products.bang-olufsen.com",
+//! );
+//! // Needs the `watcher` feature; without it prepare() fails with InvalidInput.
+//! config.watch_playback = false;
+//! let session = Session::new(config);
+//!
+//! // Runs the session steps up to the speaker's session-request. No RTP yet.
+//! let (prepared, mut events) = session.prepare().await?;
+//!
+//! // A clone of the handle can end the session from any task.
+//! let handle = prepared.handle();
+//! let on_stop_button = move || handle.stop();
+//! # let _ = &on_stop_button;
+//!
+//! // Read the events in their own task. SessionEvent is #[non_exhaustive],
+//! // so the match needs a wildcard arm.
+//! tokio::spawn(async move {
+//!     while let Some(event) = events.recv().await {
+//!         match event {
+//!             SessionEvent::Started => println!("first RTP packet taken for sending"),
+//!             SessionEvent::PausedBySpeaker => println!("speaker paused (advisory)"),
+//!             SessionEvent::ResumedBySpeaker => println!("speaker resumed"),
+//!             SessionEvent::Ended { reason } => println!("ended: {reason:?}"),
+//!             _ => {}
+//!         }
+//!     }
+//! });
+//!
+//! // Later, when the audio is ready: 10 s of dual-mono silence, then the
+//! // source ends with an empty Vec.
+//! let mut frames_left = 1000;
+//! let source = move || {
+//!     if frames_left == 0 {
+//!         return Vec::new();
+//!     }
+//!     frames_left -= 1;
+//!     let mut frame = Vec::with_capacity(312);
+//!     frame.extend_from_slice(&SILENCE_FRAME);
+//!     frame.extend_from_slice(&SILENCE_FRAME);
+//!     frame
+//! };
+//! match prepared.start(source).await? {
+//!     EndReason::ConsumerStop => println!("stopped through the handle"),
+//!     EndReason::SourceEnded => println!("the source ended"),
+//!     other => println!("the speaker ended the session: {other:?}"),
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! Two examples live in `crates/beo-mozart/examples/`:
 //!
-//! - `cargo run --release -p beo-mozart --features tokio --example session -- <speaker_ip> <speaker_jid> <seconds>`
-//!   runs a full session and streams silence.
+//! - `cargo run --release -p beo-mozart --features tokio --example session -- <speaker_ip> <speaker_jid> <seconds> [--hold <secs>] [--stop-at <secs>] [--watch]`
+//!   prepares and starts a full session and streams silence. `--hold` waits
+//!   before `start()`, `--stop-at` calls `SessionHandle::stop`, and `--watch`
+//!   sets `watch_playback` (build with `--features tokio,watcher`). It prints
+//!   one `event:` line per session event and an `end_reason:` line.
 //! - `cargo run -p beo-mozart --example discover` browses mDNS for
 //!   `_beocore._tcp` for 10 seconds.
 //!
-//! The protocol documentation is in `docs/` of the repository.
+//! The protocol documentation is in `docs/` of the repository; the live
+//! evidence for hold, takeover, end reasons and event timing is in section 20 of
+//! `docs/session-flow.md`.
 //!
 //! ## Quick start
 //!
@@ -84,6 +173,9 @@ pub mod ptp_master;
 pub mod rtp_bede;
 pub mod session;
 pub mod sptp;
+pub mod timing;
+#[cfg(feature = "watcher")]
+pub(crate) mod watcher;
 pub mod xmpp;
 
 /// Crate-level error type for `beo-mozart`.

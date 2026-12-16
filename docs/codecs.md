@@ -245,7 +245,10 @@ its silence frame by running zero-valued PCM through the LC3plus encoder
 (code-derived, source comment of `SILENCE_FRAME`).
 
 The library sends silence frames (code-derived, `session.rs`):
-- As preroll before audio content starts (default 2000 ms, `--preroll-ms`);
+- As preroll before audio content starts (default 3000 ms:
+  `SessionConfig::preroll_secs` 3.0 s in the library, `--preroll-ms 3000` in
+  `beo-stream`; the smallest value that still started cleanly in live tests is
+  in [sptp-clock.md](sptp-clock.md#convergence-behavior));
   the native leader in the capture sends no preroll, its first 3,460 payloads
   are all different
 - As an endless silence stream when no audio source is supplied

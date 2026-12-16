@@ -10,8 +10,6 @@ members = [
 bytes = "1.12"
 thiserror = "2.0"
 tracing = "0.1"
-winnow = "1.0"
-deku = "0.20"
 tokio = { version = "1.52", features = ["net", "time", "rt-multi-thread", "macros", "io-util", "sync"] }
 mdns-sd = "0.20"
 anyhow = "1.0"

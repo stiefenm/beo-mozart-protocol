@@ -404,8 +404,14 @@ are the evidence that the sequence worked on the Beosound Level):
    multicast and unicast; the native grandmaster in the capture sends multicast
    only)
 6. **Respond to Delay_Req** with Delay_Resp containing receive timestamp
-7. Wait 2 seconds for BMCA propagation before starting SPTP/RTP (the library
-   `Session` does this; the length of the wait is not tested)
+7. No wait before starting SPTP and the XMPP steps. Version 0.2.1 of the
+   library slept 2 s here; in live A/B runs of 2026-12-15 (one Beosound Emerge
+   2738 and one Beosound Level 6476, firmware 6.5.0.26, 3000 ms preroll, 3
+   microphone runs per variant and speaker) the audio started cleanly in all 18
+   runs with the 2 s sleep, with a wait for the speaker's first Delay_Req
+   capped at 2 s, and with no wait
+   ([session-flow.md, section 18](session-flow.md#shorter-start-2026-12-14-and-2026-12-15)).
+   Other models, firmware versions and a shorter preroll were not tested
 
 ## Open Questions
 

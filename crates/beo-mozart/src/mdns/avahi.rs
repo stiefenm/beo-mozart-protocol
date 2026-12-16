@@ -25,11 +25,11 @@
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use tracing::warn;
 
-use crate::xmpp::VER;
+use super::{run_id_now, slug, MdnsVariant, ServiceRecord, ServiceSpec};
 
 /// Program name of the avahi publisher.
 pub(super) const PUBLISHER: &str = "avahi-publish-service";
@@ -121,63 +121,54 @@ fn daemon_reachable() -> bool {
 
 // ── Command lines ────────────────────────────────────────────────────────
 
-/// The arguments of the two publishers (without the program name):
+/// The arguments of the two publishers (without the program name), one per
+/// record of `spec`: the instance, the service type, the port as a decimal
+/// string, then `key=value` for each TXT pair.
+///
+/// For [`MdnsVariant::Control`](super::MdnsVariant::Control) that is
 /// `_beocore._tcp` (instance = JID, port 5222) and `_bangolufsen._tcp`
 /// (instance = `<name>-<run_id>`, port 80, no `jid` key).
-pub(super) fn avahi_publish_args(our_jid: &str, our_name: &str, run_id: u64) -> [Vec<String>; 2] {
-    let beocore = vec![
-        our_jid.to_string(),
-        "_beocore._tcp".to_string(),
-        "5222".to_string(),
-        format!("ver={}", VER),
-        "txtvers=1".to_string(),
-        "spotify=1".to_string(),
-        "renderDelayMs=0".to_string(),
-        "node=beocore".to_string(),
-        format!("name={}", our_name),
-        format!("jid={}", our_jid),
-        "hash=sha-1".to_string(),
-        "connectiontype=WIRELESS".to_string(),
-    ];
-    let bangolufsen = vec![
-        format!("{}-{}", our_name, run_id),
-        "_bangolufsen._tcp".to_string(),
-        "80".to_string(),
-        "wa=00:00:00:00:00:01".to_string(),
-        "ua=00:00:00:00:00:02".to_string(),
-        "tn=9999".to_string(),
-        "sr=s".to_string(),
-        format!("sn={}", run_id),
-        "pp=0".to_string(),
-        "in=0000001".to_string(),
-        "hr=g".to_string(),
-        "fv=6.2.0.44".to_string(),
-        format!("fn={}", our_name),
-        "fb=rel".to_string(),
-        "ea=00:00:00:00:00:03".to_string(),
-        "cf=0".to_string(),
-        "bu=/api/v1/".to_string(),
-        "ba=00:00:00:00:00:04".to_string(),
-    ];
-    [beocore, bangolufsen]
+pub(super) fn avahi_publish_args(spec: &ServiceSpec) -> [Vec<String>; 2] {
+    let args = |record: &ServiceRecord| {
+        let mut args = vec![
+            record.instance.clone(),
+            record.service_type.to_string(),
+            record.port.to_string(),
+        ];
+        args.extend(
+            record
+                .txt
+                .iter()
+                .map(|(key, value)| format!("{key}={value}")),
+        );
+        args
+    };
+    [args(&spec.beocore), args(&spec.bangolufsen)]
 }
 
-/// The two publisher commands for `our_jid` and `our_name`, with one run id
-/// (unix seconds modulo 100 000 000) for both.
-pub(super) fn avahi_publish_commands(our_jid: &str, our_name: &str) -> Vec<Command> {
-    let run_id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs()
-        % 100_000_000;
-    avahi_publish_args(our_jid, our_name, run_id)
+/// The two publisher commands for `our_jid` and `our_name` in `variant`, with
+/// one run id (unix seconds modulo 100 000 000) for both.
+///
+/// Returns an error naming the record when an instance cannot be passed as the
+/// leading positional argument ([`check_publisher_arg`]).
+pub(super) fn avahi_publish_commands(
+    our_jid: &str,
+    our_name: &str,
+    variant: MdnsVariant,
+) -> Result<Vec<Command>, String> {
+    let spec = ServiceSpec::new(our_jid, our_name, run_id_now(), variant);
+    for record in [&spec.beocore, &spec.bangolufsen] {
+        check_publisher_arg(&record.instance)
+            .map_err(|e| format!("{} instance: {e}", record.service_type))?;
+    }
+    Ok(avahi_publish_args(&spec)
         .into_iter()
         .map(|args| {
             let mut cmd = Command::new(PUBLISHER);
             cmd.args(args);
             cmd
         })
-        .collect()
+        .collect())
 }
 
 /// Reject a value that cannot be passed as the leading positional argument
@@ -401,13 +392,30 @@ impl Drop for AvahiPublishers {
 
 // ── Stale-publisher sweep ────────────────────────────────────────────────
 
-/// True when `argv` is one of the two publishers this module starts for
+/// True when `instance` is `our_name`, a dash and only digits (the run id).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_name_dash_run_id(instance: &str, our_name: &str) -> bool {
+    instance
+        .strip_prefix(our_name)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|run_id| !run_id.is_empty() && run_id.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// True when `argv` is one of the publishers this module starts for
 /// `our_name`.
 ///
-/// The basename of `argv[0]` is `avahi-publish-service` AND either `argv[1]`
-/// starts with the synthetic JID prefix `9999.0000001.` and `argv[2]` is
-/// `_beocore._tcp`, or `argv[1]` is `our_name`, a dash and only digits (the
-/// run id) and `argv[2]` is `_bangolufsen._tcp`.
+/// The basename of `argv[0]` is `avahi-publish-service` AND `argv[2]` (the
+/// service type) and `argv[1]` (the instance) are one of:
+///
+/// - `_beocore._tcp` with an instance that starts with the synthetic JID
+///   prefix `9999.0000001.`;
+/// - `_bangolufsen._tcp` with the instance `our_name`, a dash and only digits
+///   (the run id);
+/// - the two shapes that only a test-only [`MdnsVariant`] run publishes:
+///   `_beocore._tcp` with the instance `our_name`, a dash and only digits
+///   (`beocore-instance-name`), and `_bangolufsen._tcp` with the instance
+///   `<slug>-mdns` (`bangolufsen-instance-mdns`; `slug` = `our_name`
+///   lower-cased, spaces replaced by hyphens).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn is_library_publisher(argv: &[String], our_name: &str) -> bool {
     let basename = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
@@ -418,13 +426,16 @@ fn is_library_publisher(argv: &[String], our_name: &str) -> bool {
     if basename(prog) != PUBLISHER {
         return false;
     }
-    let own_beocore = instance.starts_with("9999.0000001.") && service == "_beocore._tcp";
-    let own_bangolufsen = service == "_bangolufsen._tcp"
-        && instance
-            .strip_prefix(our_name)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|run_id| !run_id.is_empty() && run_id.bytes().all(|b| b.is_ascii_digit()));
-    own_beocore || own_bangolufsen
+    match service.as_str() {
+        "_beocore._tcp" => {
+            instance.starts_with("9999.0000001.") || is_name_dash_run_id(instance, our_name)
+        }
+        "_bangolufsen._tcp" => {
+            is_name_dash_run_id(instance, our_name)
+                || *instance == format!("{}-mdns", slug(our_name))
+        }
+        _ => false,
+    }
 }
 
 /// The owner marker of a publisher, read from its environment.
@@ -614,6 +625,7 @@ pub(super) fn sweep(_our_name: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xmpp::VER;
 
     const TEST_JID: &str = "9999.0000001.12345678@products.bang-olufsen.com";
 
@@ -621,9 +633,20 @@ mod tests {
         parts.iter().map(|s| s.to_string()).collect()
     }
 
+    /// The two publisher argument vectors of `variant` for the fixed test JID,
+    /// the name `beo-stream` and the run id 12345678.
+    fn variant_args(variant: MdnsVariant) -> [Vec<String>; 2] {
+        avahi_publish_args(&ServiceSpec::new(TEST_JID, "beo-stream", 12345678, variant))
+    }
+
     #[test]
     fn test_avahi_publish_args_golden() {
-        let [beocore, bangolufsen] = avahi_publish_args(TEST_JID, "beo-stream", 12345678);
+        let [beocore, bangolufsen] = avahi_publish_args(&ServiceSpec::new(
+            TEST_JID,
+            "beo-stream",
+            12345678,
+            MdnsVariant::Control,
+        ));
         let ver = format!("ver={}", VER);
         assert_eq!(
             beocore,
@@ -667,9 +690,121 @@ mod tests {
         );
     }
 
+    /// One factor at a time: `beocore-no-jid` removes exactly the `jid=`
+    /// element of the `_beocore._tcp` publisher and leaves the other service
+    /// untouched.
+    #[test]
+    fn test_variant_beocore_no_jid_removes_only_the_jid_element() {
+        let [control_beocore, control_bangolufsen] = variant_args(MdnsVariant::Control);
+        let [beocore, bangolufsen] = variant_args(MdnsVariant::BeocoreNoJid);
+
+        let without_jid: Vec<String> = control_beocore
+            .iter()
+            .filter(|a| !a.starts_with("jid="))
+            .cloned()
+            .collect();
+        assert_eq!(control_beocore.len() - 1, without_jid.len());
+        assert_eq!(beocore, without_jid);
+        assert!(!beocore.iter().any(|a| a.starts_with("jid=")));
+        // The instance is still the JID.
+        assert_eq!(beocore[0], TEST_JID);
+        assert_eq!(bangolufsen, control_bangolufsen);
+    }
+
+    #[test]
+    fn test_variant_beocore_instance_name_changes_only_the_beocore_instance() {
+        let [control_beocore, control_bangolufsen] = variant_args(MdnsVariant::Control);
+        let [beocore, bangolufsen] = variant_args(MdnsVariant::BeocoreInstanceName);
+
+        assert_eq!(beocore[0], "beo-stream-12345678");
+        assert_ne!(beocore[0], control_beocore[0]);
+        // Everything after the instance is control, the `jid=` element included.
+        assert_eq!(beocore[1..], control_beocore[1..]);
+        assert!(beocore.contains(&format!("jid={TEST_JID}")));
+        assert_eq!(bangolufsen, control_bangolufsen);
+    }
+
+    #[test]
+    fn test_variant_beocore_jid_mismatch_changes_only_the_jid_value() {
+        let [control_beocore, control_bangolufsen] = variant_args(MdnsVariant::Control);
+        let [beocore, bangolufsen] = variant_args(MdnsVariant::BeocoreJidMismatch);
+
+        let differing: Vec<usize> = (0..beocore.len())
+            .filter(|&i| beocore[i] != control_beocore[i])
+            .collect();
+        assert_eq!(beocore.len(), control_beocore.len());
+        assert_eq!(
+            differing.len(),
+            1,
+            "exactly one element differs: {beocore:?}"
+        );
+        assert_eq!(
+            beocore[differing[0]],
+            "jid=9999.0000001.62345678@products.bang-olufsen.com"
+        );
+        // The instance is still the JID, so instance and `jid` now disagree.
+        assert_eq!(beocore[0], TEST_JID);
+        assert_eq!(bangolufsen, control_bangolufsen);
+    }
+
+    #[test]
+    fn test_variant_bangolufsen_instance_mdns_changes_only_the_bangolufsen_instance() {
+        let [control_beocore, control_bangolufsen] = variant_args(MdnsVariant::Control);
+        let [beocore, bangolufsen] = variant_args(MdnsVariant::BangolufsenInstanceMdns);
+
+        assert_eq!(bangolufsen[0], "beo-stream-mdns");
+        assert_eq!(bangolufsen[1..], control_bangolufsen[1..]);
+        assert_eq!(beocore, control_beocore);
+
+        // The stem is the slug: lower-cased, spaces replaced by hyphens.
+        let [_, spaced] = avahi_publish_args(&ServiceSpec::new(
+            TEST_JID,
+            "Beo Stream",
+            12345678,
+            MdnsVariant::BangolufsenInstanceMdns,
+        ));
+        assert_eq!(spaced[0], "beo-stream-mdns");
+    }
+
+    #[test]
+    fn test_variant_bangolufsen_jid_appends_only_the_jid_element() {
+        let [control_beocore, control_bangolufsen] = variant_args(MdnsVariant::Control);
+        let [beocore, bangolufsen] = variant_args(MdnsVariant::BangolufsenJid);
+
+        let mut expected = control_bangolufsen.clone();
+        expected.push(format!("jid={TEST_JID}"));
+        assert_eq!(bangolufsen, expected);
+        assert_eq!(beocore, control_beocore);
+    }
+
+    /// One factor at a time: against control, every other variant changes
+    /// exactly one of the two publishers and leaves the other untouched.
+    #[test]
+    fn test_every_non_control_variant_changes_exactly_one_publisher() {
+        let control = variant_args(MdnsVariant::Control);
+        for variant in MdnsVariant::ALL {
+            if variant == MdnsVariant::Control {
+                continue;
+            }
+            let args = variant_args(variant);
+            let changed = (0..2).filter(|&i| args[i] != control[i]).count();
+            assert_eq!(
+                changed,
+                1,
+                "{} must change exactly one record",
+                variant.name()
+            );
+        }
+    }
+
     #[test]
     fn test_avahi_beocore_txt_matches_builder() {
-        let [beocore, _] = avahi_publish_args(TEST_JID, "Test Name", 1);
+        let [beocore, _] = avahi_publish_args(&ServiceSpec::new(
+            TEST_JID,
+            "Test Name",
+            1,
+            MdnsVariant::Control,
+        ));
         let from_builder: Vec<String> =
             super::super::build_beocore_txt_records(TEST_JID, "Test Name")
                 .into_iter()
@@ -729,6 +864,39 @@ mod tests {
         ));
     }
 
+    /// The two instance shapes that only a BEO_DEBUG_MDNS_VARIANT run publishes.
+    #[test]
+    fn test_is_library_publisher_matches_variant_instances() {
+        assert!(is_library_publisher(
+            &argv(&[
+                "avahi-publish-service",
+                "beo-stream-12345678",
+                "_beocore._tcp",
+                "5222",
+            ]),
+            "beo-stream"
+        ));
+        assert!(is_library_publisher(
+            &argv(&[
+                "avahi-publish-service",
+                "beo-stream-mdns",
+                "_bangolufsen._tcp",
+                "80",
+            ]),
+            "beo-stream"
+        ));
+        // The stem of the `-mdns` shape is the slug of the name.
+        assert!(is_library_publisher(
+            &argv(&[
+                "avahi-publish-service",
+                "beo-stream-mdns",
+                "_bangolufsen._tcp",
+                "80",
+            ]),
+            "Beo Stream"
+        ));
+    }
+
     #[test]
     fn test_is_library_publisher_ignores_unrelated() {
         for a in [
@@ -749,6 +917,36 @@ mod tests {
                 "avahi-publish-service",
                 "beo-stream-12ab",
                 "_bangolufsen._tcp",
+                "80",
+            ]),
+            argv(&[
+                "avahi-publish-service",
+                "other-mdns",
+                "_bangolufsen._tcp",
+                "80",
+            ]),
+            argv(&[
+                "avahi-publish-service",
+                "beo-stream-12ab",
+                "_beocore._tcp",
+                "5222",
+            ]),
+            argv(&[
+                "avahi-publish-service",
+                "beo-stream-",
+                "_beocore._tcp",
+                "5222",
+            ]),
+            argv(&[
+                "avahi-publish-service",
+                "beo-stream-mdns",
+                "_beocore._tcp",
+                "5222",
+            ]),
+            argv(&[
+                "avahi-publish-service",
+                "beo-stream-mdns",
+                "_http._tcp",
                 "80",
             ]),
             argv(&[
