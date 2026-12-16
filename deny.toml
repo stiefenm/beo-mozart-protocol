@@ -1,0 +1,50 @@
+# cargo-deny policy: licences, advisories, bans and sources.
+# Run locally with `cargo deny --all-features check`; CI runs the same command.
+
+[graph]
+# Cover every optional feature (watcher, codec-lc3plus, pcap-tests,
+# pcap-analysis), so a dependency behind a feature is checked too.
+all-features = true
+
+[licenses]
+# Permissive licences only. A crate passes when its licence expression is
+# satisfied by this list: for "A OR B" one allowed side is enough, for
+# "A AND B" every term must be allowed.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Zlib",
+    "CC0-1.0",
+    "MIT-0",
+    "Unlicense",
+]
+# LGPL is deliberately not allowed. The r-efi crate lists LGPL-2.1-or-later
+# only as an alternative next to MIT and Apache-2.0, so the allowed side is
+# used and the copyleft side is never relied on.
+
+# webpki-root-certs is the only crate under CDLA-Permissive-2.0 (certificate
+# data). The licence is permissive, but it is allowed for this crate alone and
+# not for the whole workspace.
+[[licenses.exceptions]]
+crate = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
+
+[bans]
+# The lock file holds two major versions of rand and two versions of r-efi,
+# pulled in by different dependencies. Duplicates are reported, not failed.
+multiple-versions = "warn"
+wildcards = "allow"
+
+[advisories]
+# A known security advisory fails the check. Unmaintained and unsound
+# reports keep the tool defaults. A yanked crate only warns.
+yanked = "warn"
+
+[sources]
+# Dependencies come from crates.io only: no other registry, no git source.
+unknown-registry = "deny"
+unknown-git = "deny"

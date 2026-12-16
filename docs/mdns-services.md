@@ -150,18 +150,27 @@ device.
 ### REST Endpoints
 
 Endpoints this project has called on a Beosound Level (live tests; firmware 6.5.0.26 on
-2026-11-30, not recorded on 2026-12-01), reached through the `bu` base URL:
+2026-11-30, not recorded on 2026-12-01) and, on 2026-12-09, on a Beosound Level 6476
+and a Beosound Emerge 2738 (both firmware 6.5.0.26), reached through the `bu` base URL:
 
 | Endpoint | Method | Result recorded |
 |---|---|---|
 | `/api/v1/beolink/self` | GET | Own JID (`jid` field); used by `beo-discover` and `beo-stream`, every hardware run |
 | `/api/v1/beolink/peers` | GET | Answered 200 on 2026-11-30 (list of Beolink peers; it still listed an older `beo-stream` JID) |
-| `/api/v1/playback/state` | GET | Answered 200 on 2026-11-30 |
+| `/api/v1/playback/state` | GET | Answered 200 on 2026-11-30. On 2026-12-09 (Level and Emerge) `beo-stream --timing` polled it every 100 ms and used the first `started` as its `rest_playback_started` mark (see [session-flow.md, section 18](session-flow.md#18-session-start-timing)); during a REST pause it read `paused`, then `started` after the play command (see [section 19](session-flow.md#19-speaker-side-pause-and-resume)) |
+| `/api/v1/playback/command/pause` | POST | Answered HTTP 201 with body `{}` on 2026-12-09 while the speaker played as the listener of a library session (Level and Emerge, 2 of 2 runs each); the playback state then read `paused` ([section 19](session-flow.md#19-speaker-side-pause-and-resume)) |
+| `/api/v1/playback/command/play` | POST | Answered HTTP 201 with body `{}` on 2026-12-09 after such a pause (Level and Emerge, 2 of 2 runs each); the playback state then read `started` again |
+| `/api/v1/state/power` | GET | Read `on` or `networkStandby` before each run of the timing and pause series of 2026-12-09 (Level and Emerge) |
+| `/api/v1/state/standby` | PUT | Answered HTTP 200 on 2026-12-09; the power state then read `networkStandby` (Level and Emerge, 5 of 5 standby entries each) |
+| `/api/v1/sound/volume/level` | PUT | Body `{"level": N}`; answered HTTP 201 on 2026-12-09, and a speaker in network standby read power `on` afterwards (Level and Emerge) |
 | `/api/v1/beolink/leave` | POST | Answered HTTP 202 on 2026-12-01; the speaker then sent a Disconnect (see [session-flow.md](session-flow.md#123-rest-triggered-leave)) |
 
-Endpoints named in earlier notes (`/api/v1/beolink/expand/{jid}`,
-`/api/v1/playback/command/pause`, `/api/v1/playback/command/play`) and the
-response headers listed there (`X-Mozart-*`, `Server`) are not in any record of
+**Response headers** (recorded on 2026-12-09, Level and Emerge, firmware
+6.5.0.26): responses under `/api/v1/` carried `Server: nginx/1.24.0`,
+`X-Mozart-Version: 6.5.0.26`, `X-Mozart-API-Version: 1` and `X-Mozart-Serial`,
+whose value equals the serial part of the speaker's JID. The page at `/` carried
+`Server: nginx/1.24.0` and none of the `X-Mozart-*` headers. The endpoint
+`/api/v1/beolink/expand/{jid}`, named in earlier notes, is not in any record of
 this project (see Open Questions).
 
 ## Advertising as a Beolink Leader
@@ -215,11 +224,16 @@ TXT records:
   ba=00:00:00:00:00:04
 ```
 
-The service name depends on the library's backend (code-derived): the avahi
-backend publishes `{our_name}-{run_id}` with the fifteen TXT keys shown; the
-mdns-sd backend publishes `{slug}-mdns` (`our_name` lower-cased, spaces replaced
-by hyphens) and adds a `jid={our_jid}` key. Both use the JID as the
-`_beocore._tcp` service name.
+Both backends publish the same records for this service (code-derived, one
+`ServiceSpec` feeds both; wire-checked on 2026-12-09, see
+[Which Advertised Fields a Speaker Reads](#which-advertised-fields-a-speaker-reads)):
+the instance name `{our_name}-{run_id}`, port 80, and the fifteen TXT keys shown,
+in that order, without a `jid` key. Both use the JID as the `_beocore._tcp`
+instance name. What still differs between the backends is in the same section:
+the SRV target host, the address records, the number of announcements, the
+`_services._dns-sd._udp.local` records and the withdrawal mechanics. The shape
+the mdns-sd backend published before and the test that chose the current one are
+described there too.
 
 The library's `tn=9999` and dummy MAC addresses mark its advertisement as a
 non-speaker device (design intent, code-derived). It uses `fv=6.2.0.44`, the
@@ -244,13 +258,17 @@ advertisement. It uses the system avahi-daemon which integrates with the
 OS network stack. Every `beo-stream` hardware run before 2026-12-01 used
 `avahi-publish-service`. The library's mdns-sd path advertised nothing until
 2026-12-01 because its services had no addresses (see
-[Alternative: mdns-sd](#alternative-mdns-sd-rust)). How speakers respond to the
-two once both announce has not been measured.
+[Alternative: mdns-sd](#alternative-mdns-sd-rust)). Once both announce, the
+tested speakers connected with either (2026-12-09, see
+[Which Advertised Fields a Speaker Reads](#which-advertised-fields-a-speaker-reads)).
 
 The library implements this path as `MdnsBackend::Avahi` of
 `beo_mozart::mdns::advertise_services_with`; `MdnsBackend::Auto`, the default of
 that function and of `Session`, chooses it when `avahi-publish-service` is on
-`PATH` and avahi-daemon is reachable (code-derived). The example invocations
+`PATH` and avahi-daemon is reachable (code-derived). The tested speakers
+connected with this backend and with the mdns-sd backend alike (see
+[Which Advertised Fields a Speaker Reads](#which-advertised-fields-a-speaker-reads)).
+The example invocations
 below are the library's arguments, shortened (it passes every TXT key listed
 above):
 
@@ -289,8 +307,11 @@ on Linux; macOS and Windows are untested (see the scope sentence of
 
 Register both `_beocore._tcp` and `_bangolufsen._tcp` with the same TXT record
 values shown above. The crate API accepts a `ServiceInfo` struct with name, type,
-port, and a `HashMap<String, String>` for TXT records — the same key/value pairs
-used with `avahi-publish-service`.
+port, and the TXT properties. The library passes them as an ordered list of
+key/value pairs, the same pairs in the same order as the arguments of
+`avahi-publish-service` (a `HashMap` would publish them in an arbitrary order).
+Both backends are built from one `ServiceSpec`, and a unit test compares the
+avahi arguments with the `ServiceInfo` values field by field (code-derived).
 
 **Addresses must be set.** In mdns-sd 0.20 an empty IP string passed to
 `ServiceInfo::new` is an empty address set, not automatic detection. Call
@@ -316,6 +337,121 @@ Auto mode announces on every interface that has an address, including loopback
 and virtual bridges, and adds AAAA records (6 interfaces and 11 AAAA records on
 the test host); see Open Questions.
 
+## Which Advertised Fields a Speaker Reads
+
+**Question.** Does a speaker still connect inbound to the host's XMPP listener
+and send `session-request` when one field of the advertisement differs from a
+working one: the `_beocore._tcp` instance name, its `jid` TXT key, or the
+`_bangolufsen._tcp` instance name and `jid` key? And which name does the
+speaker's inbound stream header (the `to` attribute) address when the instance
+name and the `jid` value differ from each other?
+
+**Method (live test, 2026-12-09).** One field was changed at a time against a
+working control (V0, the avahi output of the library as documented above). All
+runs used the avahi backend, so the comparison is between fields, not between
+backends. Each run: `beo-stream` with 10 s of silence as input, speaker volume
+set low, a packet capture of the speaker's XMPP traffic and of mDNS. A run counts
+as a success when the speaker connects inbound to TCP 5222 and sends
+`session-request` within 60 s. Per device, two runs of each variant, with a
+control run before and after each variant run (five control runs per device); a
+variant run is counted only when both of its neighbouring control runs succeeded.
+The rule for the verdict was fixed before the first run. Every run has its own
+capture.
+
+| Variant | What it changed against V0 |
+|---|---|
+| V0 | Control: `_beocore._tcp` instance = the JID, TXT `jid` = the JID; `_bangolufsen._tcp` instance `{our_name}-{run_id}`, fifteen keys, no `jid` key |
+| V1 | `_beocore._tcp` instance `beo-stream-{run_id}` instead of the JID (TXT `jid` still the JID) |
+| V2 | `_beocore._tcp` TXT without the `jid` key |
+| V3 | `_beocore._tcp` TXT `jid` = a second, different JID (instance still the JID) |
+| V4 | `_bangolufsen._tcp` instance `beo-stream-mdns`, the shape the mdns-sd backend published up to version 0.2.1 (`{slug}-mdns`) |
+| V5 | `_bangolufsen._tcp` TXT with a trailing `jid` key, as the mdns-sd backend published up to version 0.2.1 |
+
+**Beosound Level 6476, firmware 6.5.0.26, 2026-12-09** (live test):
+
+| Variant | Result |
+|---|---|
+| V0 control | session-request in 5 of 5 runs |
+| V1 instance name differs | session-request in 2 of 2 runs |
+| V2 no `jid` key | session-request in 0 of 2 runs (no inbound connection) |
+| V3 `jid` value differs | session-request in 0 of 2 runs (inbound connection, no session-request) |
+| V4 `_bangolufsen._tcp` instance `beo-stream-mdns` | session-request in 2 of 2 runs |
+| V5 `_bangolufsen._tcp` with `jid` key | session-request in 2 of 2 runs |
+
+**Beosound Emerge 2738, firmware 6.5.0.26, 2026-12-09** (live test):
+
+| Variant | Result |
+|---|---|
+| V0 control | session-request in 5 of 5 runs |
+| V1 instance name differs | session-request in 2 of 2 runs |
+| V2 no `jid` key | session-request in 0 of 2 runs (no inbound connection) |
+| V3 `jid` value differs | session-request in 0 of 2 runs (inbound connection, no session-request) |
+| V4 `_bangolufsen._tcp` instance `beo-stream-mdns` | session-request in 2 of 2 runs |
+| V5 `_bangolufsen._tcp` with `jid` key | session-request in 2 of 2 runs |
+
+**What the inbound stream header addressed.** In V1 (instance name differs, TXT
+`jid` = the current JID) both speakers addressed the inbound stream to the
+current JID, which is the TXT `jid` value and not the instance name (2 of 2 runs
+per device). In V3 (instance = the current JID, TXT `jid` = a second JID) both
+speakers addressed the inbound stream to the second JID, the TXT `jid` value (2
+of 2 runs per device). They then sent `disco#info` and `negotiation-request` but
+no `_notification-subscribe` and no `session-request`, on either connection. In
+V2 no inbound connection was made at all in 2 of 2 runs per device; the only
+connection was the host's outbound one, on which the speaker handshook and sent
+no `session-request`. So, in these runs, the speakers read the `jid` TXT key of
+`_beocore._tcp`, took the stream address from it, and did not connect without
+it. The `_beocore._tcp` instance name could differ from the JID without
+changing the result, and the `_bangolufsen._tcp` instance name and `jid` key did
+not change it.
+
+**Limits.** Two models, one firmware (6.5.0.26), one date (2026-12-09), one
+host, the avahi backend and silence as audio input. Nothing was varied beyond
+the five fields; the SRV host name was not varied. Hiding one of the two
+services entirely was not tested (see Open Questions). The Level series ran
+after a reboot of the Level and after a change on the WLAN access point, the
+Emerge series did not; both series gave the same result on every field. Whether
+other firmware or other Mozart-platform models behave alike is open. The runs say
+what the speakers did, not why: that a speaker that finds a mismatched `jid`
+sends no `session-request` does not show that it compares the two names.
+
+**Resulting alignment of the two backends.** Rule: a field that mattered keeps
+the value that connected; a field that did not matter takes the candidate
+closest to what the real speakers advertise (read-only `avahi-browse` of both
+speakers, 2026-12-09: `_beocore._tcp` instance = the JID with a `jid` key equal
+to it; `_bangolufsen._tcp` instance `Beosound-<model>-<serial>`, no `jid` key).
+All five fields therefore keep the control value. Both backends now publish the
+same records (code-derived, and compared on the wire for one run of each backend
+per device):
+
+- `_beocore._tcp`: instance = the JID, port 5222, the nine TXT keys listed above
+  in that order, `jid` = the JID.
+- `_bangolufsen._tcp`: instance `{our_name}-{run_id}`, port 80, the fifteen TXT
+  keys listed above in that order, no `jid` key.
+- TTLs: 4500 s for PTR and TXT records, 120 s for SRV records (seen on the wire
+  for both backends; the library sets no TTL, so these are the daemons' values).
+
+Each speaker then connected inbound and sent `session-request`, on the stream
+addressed to the current JID, with the avahi backend in 2 of 2 runs and with the
+mdns-sd backend in 2 of 2 runs (Level and Emerge, firmware 6.5.0.26, 2026-12-09;
+live test).
+
+**What still differs between the backends** (one avahi and one mdns-sd run per
+device on the wire, 2026-12-09), all of it in what the daemon does and not in a
+field the library fills:
+
+| Difference | avahi | mdns-sd | Reason |
+|---|---|---|---|
+| SRV target host | the host name avahi-daemon announces | `beo-stream.local` (`{slug}.local.`) | avahi-daemon owns the host name and the library passes none; mdns-sd needs one and the library derives it from the name. Not varied in the matrix; the speakers connected in 8 of 8 confirmation runs |
+| Address records | IPv4 and IPv6 frames, one A and four AAAA records in the compared runs, no link-local | IPv4 and IPv6 frames, one A record and more AAAA records, including link-local addresses of the host's other interfaces | mdns-sd announces every address of every interface it selects (`enable_addr_auto()`); avahi-daemon its own address set |
+| Announcements | three in the compared Emerge run, after three probes | two in the compared Emerge run, after probes | behaviour of the two daemons; the library has no setting for it in mdns-sd 0.20.0 |
+| `_services._dns-sd._udp.local` PTR records | announced and withdrawn for both service types | not sent, neither announced nor withdrawn | behaviour of the two daemons |
+| Withdrawal | goodbye burst (TTL 0) for PTR, SRV and TXT and the meta PTRs when the publisher ends; the A and AAAA records are re-announced with TTL 120, not withdrawn | goodbye burst (TTL 0) for PTR, SRV, TXT, A and AAAA when the advertisement is dropped | avahi withdraws when each publisher gets SIGTERM, mdns-sd when the guard is dropped and the daemon shut down |
+
+The speakers connected with both backends in every confirmation run, so none of
+these differences stopped a session in the tested runs. Whether a speaker reads
+the `_services._dns-sd._udp.local` records or needs a third announcement was not
+varied and is open.
+
 ## Discovery Behavior
 
 In the hardware record below (Beosound Level, 2026-12-01), the speaker reacted to
@@ -328,8 +464,9 @@ a newly announced `_beocore._tcp` instance as follows:
 3. The XMPP exchange that follows is in [session-flow.md](session-flow.md)
    (section 3 documents the library's stream header, code-derived)
 
-Whether the speaker reads the `jid` TXT record, and what it keys its peer table
-by, is not determined (see Open Questions). The library's XMPP listener answers
+In the 2026-12 runs the speakers read the `jid` TXT record (see
+[Which Advertised Fields a Speaker Reads](#which-advertised-fields-a-speaker-reads));
+what they key their peer table by is not determined (see Open Questions). The library's XMPP listener answers
 a connection from a host that is not the target speaker with a stream header and
 holds the socket open without processing IQs, up to a fixed number of held
 connections (code-derived, `NON_TARGET_LIMIT` in `xmpp.rs`). Whether the second
@@ -365,7 +502,9 @@ proceed with a full disco#info exchange. The library's `ver` does not match the
 hash of its own disco#info answer (see Note above) and sessions still completed.
 
 **Q: Does a speaker need both `_beocore._tcp` and `_bangolufsen._tcp` to connect?**
-No run hid only one service, so the need for each is unknown.
+No run hid only one service, so the need for each is unknown. The matrix of
+2026-12-09 changed fields of both services but did not hide either one (see
+[Which Advertised Fields a Speaker Reads](#which-advertised-fields-a-speaker-reads)).
 
 **Q: Which other services do speakers advertise, and what do `_speakerlink._tcp` and `_googlezone._tcp` carry?**
 Earlier notes listed AirPlay (port 7000) and Tidal Connect (port 2019) services,
@@ -379,16 +518,29 @@ The capture shows `sr=s` throughout, `hr=g` (Level) and `hr=e` (Emerge), `pp=0`,
 `cf=0` and a placeholder time stamp for `pt`. Earlier notes gave `l` (listener)
 and `r` (leader) as further `sr` values; no record shows them.
 
-**Q: Do the REST endpoints `beolink/expand/{jid}`, `playback/command/pause` and `playback/command/play` exist, and which headers do REST responses carry?**
-Earlier notes listed them together with the response headers `X-Mozart-Serial`,
-`X-Mozart-Version`, `X-Mozart-API-Version` and `Server: nginx/1.24.0`. No test of
-this project called them or recorded the headers.
+**Q: Does the REST endpoint `beolink/expand/{jid}` exist, and do the REST response headers differ on other firmware or models?**
+Earlier notes listed `beolink/expand/{jid}`, `playback/command/pause` and
+`playback/command/play` together with the response headers `X-Mozart-Serial`,
+`X-Mozart-Version`, `X-Mozart-API-Version` and `Server: nginx/1.24.0`. Narrowed on
+2026-12-09 (live test, Beosound Level 6476 and Beosound Emerge 2738, firmware
+6.5.0.26): `playback/command/pause` and `playback/command/play` answered HTTP 201
+(see [REST Endpoints](#rest-endpoints)), and the four headers were recorded on
+responses under `/api/v1/`, with `X-Mozart-Version: 6.5.0.26` and
+`X-Mozart-API-Version: 1`. Open: whether `beolink/expand/{jid}` exists (no test
+called it), what the value of `X-Mozart-API-Version` refers to, and whether other
+firmware or models send the same headers.
 
 **Q: What happens when a speaker sleeps?**
 The claims of earlier notes (WiFi sleep after 1-2 minutes, ports unreachable,
 mDNS announcements persisting briefly) have no capture or test record. The
 heartbeat's role in keeping a speaker awake is untested (see
-[heartbeat.md](heartbeat.md)).
+[heartbeat.md](heartbeat.md)). One dated observation of network standby (live
+test, 2026-12-09, Beosound Emerge 2738 and Beosound Level 6476, firmware
+6.5.0.26): 180 s after `PUT /api/v1/state/standby` each speaker was listed by the
+discovery probe, answered REST with `networkStandby` and completed a session, in
+5 of 5 cycles each (see
+[session-flow.md, section 18](session-flow.md#18-session-start-timing)). Longer
+standby periods were not tested.
 
 **Q: Does a speaker ever connect to an address other than the host's address on the speaker's network?**
 Auto mode announces on every interface that has an address and adds AAAA
@@ -409,7 +561,16 @@ the cause is unknown.
 **Q: Which rule makes the Beosound Level ignore a freshly advertised peer while an older per-run instance is still cached?**
 The Level connected inbound only to the JIDs of earlier runs and never opened a
 connection for the current one (see "Withdraw on exit"). Whether it keys its
-peer table by JID, by host, or is affected by the cache TTL is unknown. After the
+peer table by JID, by host, or is affected by the cache TTL is unknown. Narrowed
+on 2026-12-09 (live test, Level and Emerge, firmware 6.5.0.26): the stream a
+speaker opens is addressed to the value of the `jid` TXT key of the
+`_beocore._tcp` record, not to its instance name (2 of 2 runs per device with a
+differing instance name, 2 of 2 with a differing `jid` value), and a speaker
+whose `jid` value differed from the instance sent no `session-request` (see
+[Which Advertised Fields a Speaker Reads](#which-advertised-fields-a-speaker-reads)).
+That test did not set up a stale entry (the host sent goodbyes at the end of each
+run, but whether a speaker dropped its cached instance was not checked), so it
+does not show what the Level does with an older cached instance. After the
 failures, the other speaker on the network was seen querying for both the fresh
 and the stale instance, so it had received the fresh announcement; no packet from
 the Level mentions the fresh JID, which does not show whether it received it.
@@ -418,17 +579,30 @@ the Level mentions the fresh JID, which does not show whether it received it.
 The runs on the withdrawal build succeeded back to back, and the host sent
 record packets about 200 ms after the Disconnect, consistent with goodbyes.
 `tcpdump -vv` text output does not print TTLs and no pcap was kept, so TTL 0 is
-not verified at packet level.
+not verified at packet level. Narrowed on 2026-12-09: the captures of all 30
+matrix runs (avahi backend) and all 8 confirmation runs (both backends, Level
+and Emerge) show mDNS frames with TTL 0 sent by the host when a run ended, and
+the wire comparison of one avahi run and one mdns-sd run per device shows TTL 0
+for the PTR, SRV and TXT records of both services, so the host side is verified
+at packet level. Whether a speaker honours them is shown only as far as the
+control runs that followed other runs on the same speaker succeeded (the four
+control runs after other runs, of five per device, all did); a stale entry was
+not tested.
 
 **Q: Does a stale entry from a process that could not send goodbyes (for example after SIGKILL) reproduce the failure on its own?**
 Not tested. A killed process cannot withdraw its instance.
 
-**Q: Does a `Session` that advertises through avahi-daemon reach an XMPP session with a speaker?**
-Not tested. `Session` uses the avahi backend since version 0.2.1 when
-avahi-daemon is reachable; its arguments are those of the `beo-stream` hardware
-runs. No run of `Session` with that backend against a speaker is recorded,
-neither on a host with avahi-daemon (for example Raspberry Pi OS on aarch64) nor
-with the mdns-sd fallback on a host without it.
+**Q: Does a `Session` that advertises through avahi-daemon reach an XMPP session with a speaker on other hosts, and does its mdns-sd fallback?**
+`Session` uses the avahi backend since version 0.2.1 when avahi-daemon is
+reachable. Narrowed on 2026-12-09 (live test): `examples/session.rs`, which runs
+`Session::run_with_source` with `SessionConfig::new` (so `MdnsBackend::Auto`),
+used the avahi backend on a Linux laptop with avahi-daemon (log line
+`mDNS: using avahi-publish-service`), and the speaker sent `session-request` in
+2 of 2 runs on a Beosound Emerge 2738 and 2 of 2 runs on a Beosound Level 6476
+(firmware 6.5.0.26); all four runs ended with exit code 0 (see
+[session-flow.md, section 18](session-flow.md#session-path)). Open: other hosts
+(for example Raspberry Pi OS on aarch64), and the mdns-sd fallback of `Auto` on a
+host without avahi-daemon.
 
 **Q: Does the `beo-stream` mdns-sd path withdraw its advertisement on SIGINT and SIGTERM?**
 The earlier SIGINT and SIGTERM hardware runs used `avahi-publish-service`. That

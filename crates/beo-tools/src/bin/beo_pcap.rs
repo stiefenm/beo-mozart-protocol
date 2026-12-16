@@ -66,6 +66,10 @@ enum Commands {
         /// Write the private original-to-placeholder mapping here (never publish it)
         #[arg(long)]
         mapping: Option<PathBuf>,
+        /// Write every self-audit finding here with its input frame number, protocol, class,
+        /// offset and matched bytes (private, mode 0600: it holds real identifiers, never publish it)
+        #[arg(long = "findings-report")]
+        findings_report: Option<PathBuf>,
     },
     /// Look for identifiers that should not be in a shared capture; exit 0 when clean, 1 with findings
     Audit {
@@ -390,11 +394,13 @@ fn run_anonymize(
     hosts: Vec<Ipv4Addr>,
     keep_ports: Vec<u16>,
     mapping: Option<PathBuf>,
+    findings_report: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let opts = beo_tools::anonymize::AnonymizeOptions {
         hosts,
         keep_ports,
         mapping_path: mapping,
+        findings_report,
     };
     let report = beo_tools::anonymize::anonymize_file(&input, &output, &opts)?;
     eprintln!(
@@ -459,6 +465,7 @@ fn main() -> anyhow::Result<()> {
             hosts,
             keep_ports,
             mapping,
-        } => run_anonymize(input, output, hosts, keep_ports, mapping),
+            findings_report,
+        } => run_anonymize(input, output, hosts, keep_ports, mapping, findings_report),
     }
 }

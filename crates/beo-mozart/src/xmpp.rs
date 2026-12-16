@@ -17,6 +17,26 @@
 //! (`docs/session-flow.md` section 12.1) and closes both streams.
 //! `run_xmpp_session` is the older detached form of the same flow.
 //!
+//! ## A speaker that vanishes
+//!
+//! A speaker that loses power or drops off the network sends no FIN and no
+//! RST, so its TCP connections stay half-open and a blocked read never
+//! returns. A live power cut of one Beosound Emerge (held session, library:
+//! a development build after 0.2.1, firmware 6.5.0.26, one run) ended
+//! with no event in 300 s. Every XMPP connection to the speaker (the one we
+//! open and the ones it opens) therefore gets TCP keepalive (first probe after
+//! 10 s idle, 3 probes 5 s apart) and, on Linux and Android, `TCP_USER_TIMEOUT`
+//! of 20 s. The library is designed to see a vanished speaker as a failed
+//! read at most 25 s after the last packet received from it (idle connection;
+//! platforms other than Linux, Android, macOS, iOS, FreeBSD, NetBSD and
+//! Windows use their own probe interval and count, so their bound is
+//! longer), and the session then ends through
+//! `XmppSession::connections_lost`, which waits 2 s with no open connection
+//! before it turns `true` (about 27 s in all). That bound comes from the kernel
+//! settings and is covered by tests of the settings and of the error path. In
+//! one live power cut of a speaker during a held session, the session ended
+//! with the error 15 s after the speaker's last packet.
+//!
 //! ## Security note
 //!
 //! JID strings embedded in XML stanzas must not contain XML special characters.
@@ -389,6 +409,42 @@ pub fn build_unsubscribe_set(iq_id: &str, to_jid: &str, from_jid: &str) -> Strin
     )
 }
 
+/// Escape the five XML special characters for use inside an attribute value.
+///
+/// Used only by [`build_notification_subscribe_set`], whose `to_jid` / `from_jid`
+/// arguments come from the caller of a test-only probe.
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Build a leader-to-speaker `_notification-subscribe` SET.
+///
+/// Test-only probe for live trigger runs. The body is the one the
+/// speaker sends to the leader (`docs/session-flow.md` section 6.1, quoted from the
+/// capture) with the roles swapped: from the leader, to the speaker. The
+/// leader-to-speaker direction is untested; no capture holds it. The speaker's
+/// reply (result, error, or nothing) is the observation, so the library only logs it.
+#[doc(hidden)]
+pub fn build_notification_subscribe_set(iq_id: &str, to_jid: &str, from_jid: &str) -> String {
+    format!(
+        r#"<iq id="{}" to="{}" from="{}" type="set"><_notification-subscribe xmlns="beocore.notifications.1"><_notification-filter><Filter><Filter><includeKindFilter><item>playing</item><item>source</item></includeKindFilter><excludeTypeFilter></excludeTypeFilter></Filter></Filter></_notification-filter></_notification-subscribe></iq>"#,
+        escape_xml_attr(iq_id),
+        escape_xml_attr(to_jid),
+        escape_xml_attr(from_jid)
+    )
+}
+
 /// Build negotiation-request GET (queries speaker's streaming capabilities).
 pub fn build_negotiation_request_query(iq_id: &str, to_jid: &str, from_jid: &str) -> String {
     format!(
@@ -574,8 +630,15 @@ pub struct XmppSessionInfo {
 
 #[cfg(feature = "tokio")]
 pub use tokio_impl::{
-    run_xmpp_session, start_xmpp_session, start_xmpp_session_with_reverse_handshake, XmppSession,
+    run_xmpp_session, start_xmpp_session, start_xmpp_session_probe, start_xmpp_session_timed,
+    start_xmpp_session_waited, start_xmpp_session_with_reverse_handshake, OutboundWait,
+    XmppSession, OUTBOUND_WAIT_CAP,
 };
+
+/// The loopback harness of the XMPP tests (a fake speaker wired to a live
+/// [`XmppSession`]), shared with the session tests.
+#[cfg(all(test, feature = "tokio"))]
+pub(crate) use tokio_impl::tests as loopback;
 
 #[cfg(feature = "tokio")]
 mod tokio_impl {
@@ -591,8 +654,13 @@ mod tokio_impl {
     use tokio::task::JoinHandle;
     use tracing::{debug, info, warn};
 
+    use crate::timing::{SessionTimeline, TimingMark};
+
     /// IQ id used for the Disconnect we send (matches `docs/session-flow.md` 12.1).
     const DISCONNECT_IQ_ID: &str = "999";
+
+    /// IQ id of the test-only leader-to-speaker `_notification-subscribe` probe.
+    const NOTIFICATION_SUBSCRIBE_PROBE_ID: &str = "beo-nsub-1";
 
     /// How long the outbound task waits at shutdown for an inbound target
     /// connection to send the Disconnect before it considers sending it itself.
@@ -612,6 +680,92 @@ mod tokio_impl {
     /// How long a non-target peer has to send its stream header.
     const NON_TARGET_PREAMBLE_TIMEOUT: Duration = Duration::from_secs(2);
 
+    /// TCP liveness settings of one XMPP connection to the speaker.
+    ///
+    /// A speaker that loses power or drops off the network sends no FIN and no
+    /// RST, so the connection stays half-open and a blocked `read` never returns
+    /// (docs/session-flow.md section 20.6: no `Ended` in 300 s). These settings make the kernel
+    /// give up on such a peer, which turns the blocked `read` into an error.
+    #[derive(Debug, Clone, Copy)]
+    struct Liveness {
+        /// `TCP_KEEPIDLE`: idle time before the first keepalive probe.
+        keepalive_idle: Duration,
+        /// `TCP_KEEPINTVL`: time between probes.
+        keepalive_interval: Duration,
+        /// `TCP_KEEPCNT`: unanswered probes before the connection is dropped.
+        keepalive_retries: u32,
+        /// `TCP_USER_TIMEOUT` (Linux and Android only): how long written data may
+        /// stay unacknowledged before the connection is dropped.
+        user_timeout: Duration,
+    }
+
+    /// How long the count of open speaker connections must stay at zero before
+    /// `connections_lost` turns `true`. A speaker that closes its old connection
+    /// and opens a replacement passes through zero for a moment; a replacement
+    /// that opens within this time keeps the link alive. It adds to the
+    /// detection time of a vanished speaker (see [`LIVENESS`]).
+    const CONNECTIONS_LOST_GRACE: Duration = Duration::from_secs(2);
+
+    /// The values used for every XMPP connection to the speaker.
+    ///
+    /// Idle connection: the first probe goes out after 10 s of silence and the
+    /// connection is dropped after 3 unanswered probes 5 s apart, so a vanished
+    /// speaker is detected at most 10 s + 3 x 5 s = 25 s after the last packet
+    /// received from it (on Linux `TCP_USER_TIMEOUT` can only shorten this).
+    /// Unacknowledged writes (a reply to a stanza) fail after 20 s on Linux and
+    /// Android. A speaker that is alive answers the probes in its TCP stack, so
+    /// a quiet but healthy connection is not affected. The connection error
+    /// ends the read loop and reaches the session as `connections_lost`.
+    const LIVENESS: Liveness = Liveness {
+        keepalive_idle: Duration::from_secs(10),
+        keepalive_interval: Duration::from_secs(5),
+        keepalive_retries: 3,
+        user_timeout: Duration::from_secs(20),
+    };
+
+    /// Apply `liveness` to `stream`: `SO_KEEPALIVE` with the probe timing and, on
+    /// Linux and Android, `TCP_USER_TIMEOUT`.
+    ///
+    /// On platforms other than Linux, Android, macOS, iOS, FreeBSD, NetBSD and
+    /// Windows only the idle time can be set, so the probe interval and count
+    /// are the operating system defaults there (a longer bound).
+    fn apply_liveness(stream: &TcpStream, liveness: &Liveness) -> std::io::Result<()> {
+        let sock = socket2::SockRef::from(stream);
+        let keepalive = socket2::TcpKeepalive::new().with_time(liveness.keepalive_idle);
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "windows"
+        ))]
+        let keepalive = keepalive
+            .with_interval(liveness.keepalive_interval)
+            .with_retries(liveness.keepalive_retries);
+        sock.set_tcp_keepalive(&keepalive)?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        sock.set_tcp_user_timeout(Some(liveness.user_timeout))?;
+        Ok(())
+    }
+
+    /// Best-effort [`apply_liveness`] with [`LIVENESS`] for one connection: a
+    /// failure is logged and the connection is used without the setting.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn set_liveness(stream: &TcpStream, shared: &SessionShared, what: &str) {
+        match apply_liveness(stream, &LIVENESS) {
+            Ok(()) => {
+                #[cfg(test)]
+                shared.liveness_set.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(e) => warn!(
+                "could not set the TCP liveness options on the {} XMPP connection: {}",
+                what, e
+            ),
+        }
+    }
+
     // ── Shared session state ──────────────────────────────────────────
 
     /// State shared by the accept loop, the connection tasks and the
@@ -621,31 +775,64 @@ mod tokio_impl {
         shutdown_tx: watch::Sender<bool>,
         /// `true` once the target speaker sent a Disconnect.
         left_tx: watch::Sender<bool>,
+        /// `true` once every connection to the speaker closed with no Disconnect.
+        lost_tx: watch::Sender<bool>,
+        /// `true` once our negotiation-result to the speaker's own
+        /// negotiation-request was written on an inbound connection addressed to
+        /// our JID (the end of the speaker's handshake burst). Held state, not an
+        /// edge: a wait that starts later still sees it.
+        handshake_tx: watch::Sender<bool>,
         /// Session id of the most recent session ack (the Disconnect `connectionId`).
         session_id: Mutex<Option<String>>,
         /// Set (compare-and-swap) by whichever task sends the Disconnect.
         disconnect_sent: AtomicBool,
+        /// Set by [`XmppSession::detach`]: the handle gave up ownership, so a later
+        /// close of the connections is not a link loss for any supervisor.
+        released: AtomicBool,
         /// Number of inbound target connections currently open.
         inbound_open: AtomicUsize,
+        /// Number of open connections to the speaker: the outbound connection plus
+        /// every inbound target connection.
+        speaker_conns: AtomicUsize,
         /// Number of those whose stream header is addressed (`to=`) to our current JID.
         /// Diagnostic only: a speaker that connects from a cached mDNS entry of an
         /// earlier run addresses that run's JID instead.
         inbound_to_us: AtomicUsize,
         /// Tracked tasks (accept loop, target connections, outbound).
         tasks: Mutex<Vec<JoinHandle<()>>>,
+        /// Optional timing marks of the session start; every mark is a no-op
+        /// when this is `None`.
+        timeline: Option<Arc<SessionTimeline>>,
+        /// Connections that got the TCP liveness options (tests only).
+        #[cfg(test)]
+        liveness_set: AtomicUsize,
     }
 
     impl SessionShared {
-        fn new() -> Arc<Self> {
+        fn new(timeline: Option<Arc<SessionTimeline>>) -> Arc<Self> {
             Arc::new(Self {
                 shutdown_tx: watch::channel(false).0,
                 left_tx: watch::channel(false).0,
+                lost_tx: watch::channel(false).0,
+                handshake_tx: watch::channel(false).0,
                 session_id: Mutex::new(None),
                 disconnect_sent: AtomicBool::new(false),
+                released: AtomicBool::new(false),
                 inbound_open: AtomicUsize::new(0),
+                speaker_conns: AtomicUsize::new(0),
                 inbound_to_us: AtomicUsize::new(0),
                 tasks: Mutex::new(Vec::new()),
+                timeline,
+                #[cfg(test)]
+                liveness_set: AtomicUsize::new(0),
             })
+        }
+
+        /// Record a timing mark (first write wins); no-op without a timeline.
+        fn mark(&self, m: TimingMark) {
+            if let Some(t) = &self.timeline {
+                t.mark(m);
+            }
         }
 
         fn shutdown_rx(&self) -> watch::Receiver<bool> {
@@ -656,8 +843,69 @@ mod tokio_impl {
             self.shutdown_tx.send_replace(true);
         }
 
+        /// Subscribe to the speaker-handshake signal.
+        fn handshake_rx(&self) -> watch::Receiver<bool> {
+            self.handshake_tx.subscribe()
+        }
+
+        /// The speaker's handshake burst is over: set the mark and the signal.
+        fn set_handshake_done(&self) {
+            self.mark(TimingMark::SpeakerHandshakeDone);
+            self.handshake_tx.send_replace(true);
+        }
+
         fn mark_speaker_left(&self) {
             self.left_tx.send_replace(true);
+        }
+
+        /// Count one more open connection to the speaker (outbound or inbound).
+        fn speaker_conn_opened(&self) {
+            self.speaker_conns.fetch_add(1, Ordering::SeqCst);
+        }
+
+        /// Whether a close of every connection would be a lost link: a session
+        /// exists, our own teardown has not begun (close, detach, Drop), the speaker
+        /// did not leave, and no Disconnect was claimed.
+        fn link_loss_possible(&self) -> bool {
+            let own_teardown = *self.shutdown_tx.borrow() || self.released.load(Ordering::SeqCst);
+            self.session_id().is_some()
+                && !own_teardown
+                && !*self.left_tx.borrow()
+                && !self.disconnect_sent.load(Ordering::SeqCst)
+        }
+
+        /// Set `connections_lost` if no connection is open and the link loss is
+        /// still possible. The value never resets: a Disconnect that arrives later
+        /// does not undo it.
+        fn confirm_lost(&self) {
+            if self.speaker_conns.load(Ordering::SeqCst) == 0 && self.link_loss_possible() {
+                self.lost_tx.send_replace(true);
+            }
+        }
+
+        /// Count one connection to the speaker as closed. When it was the last one
+        /// and the close was neither ours nor an announced end
+        /// ([`Self::link_loss_possible`]), `connections_lost` is set after
+        /// [`CONNECTIONS_LOST_GRACE`], unless a connection was opened or an end
+        /// was announced in the meantime. Without a tokio runtime (the guard is
+        /// dropped outside one) no replacement can arrive, so it is set at once.
+        fn speaker_conn_closed(self: &Arc<Self>) {
+            if self.speaker_conns.fetch_sub(1, Ordering::SeqCst) != 1 {
+                return;
+            }
+            if !self.link_loss_possible() {
+                return;
+            }
+            match tokio::runtime::Handle::try_current() {
+                Ok(runtime) => {
+                    let shared = Arc::clone(self);
+                    runtime.spawn(async move {
+                        tokio::time::sleep(CONNECTIONS_LOST_GRACE).await;
+                        shared.confirm_lost();
+                    });
+                }
+                Err(_) => self.confirm_lost(),
+            }
         }
 
         fn set_session_id(&self, id: &str) {
@@ -724,6 +972,7 @@ mod tokio_impl {
     impl InboundGuard {
         fn new(shared: Arc<SessionShared>) -> Self {
             shared.inbound_open.fetch_add(1, Ordering::SeqCst);
+            shared.speaker_conn_opened();
             Self {
                 shared,
                 addressed_to_us: false,
@@ -745,6 +994,23 @@ mod tokio_impl {
             if self.addressed_to_us {
                 self.shared.inbound_to_us.fetch_sub(1, Ordering::SeqCst);
             }
+            self.shared.speaker_conn_closed();
+        }
+    }
+
+    /// Counts the open outbound connection to the speaker for the lifetime of the guard.
+    struct OutboundGuard(Arc<SessionShared>);
+
+    impl OutboundGuard {
+        fn new(shared: Arc<SessionShared>) -> Self {
+            shared.speaker_conn_opened();
+            Self(shared)
+        }
+    }
+
+    impl Drop for OutboundGuard {
+        fn drop(&mut self) {
+            self.0.speaker_conn_closed();
         }
     }
 
@@ -841,7 +1107,7 @@ mod tokio_impl {
         //
         // Section 12.2 documents the result IQ (empty `Disconnect` element) only
         // in the speaker-to-leader direction. The leader-to-speaker reply sent
-        // here mirrors it and stays UNVERIFIED until the 04-14 hardware step
+        // here mirrors it and stays UNVERIFIED until a hardware run
         // records a speaker-initiated Disconnect (`POST /api/v1/beolink/leave`).
         if iq_type == "set" && iq_block.contains(r#"<Disconnect xmlns="beocore.player.1""#) {
             info!("Disconnect received from speaker (id={})", iq_id);
@@ -1061,6 +1327,7 @@ mod tokio_impl {
         ctx: Arc<ServerCtx>,
     ) -> Result<(), BeoMozartError> {
         let mut open = InboundGuard::new(Arc::clone(&ctx.shared));
+        set_liveness(&stream, &ctx.shared, "inbound");
         let our_jid = ctx.our_jid.as_str();
         let speaker_ip = ctx.speaker_ip.to_string();
 
@@ -1081,12 +1348,14 @@ mod tokio_impl {
         validate_jid(&from_jid)?;
 
         info!("target speaker {} connected from {}", from_jid, addr);
+        ctx.shared.mark(TimingMark::SpeakerInboundConnected);
 
         // Which JID did the speaker address? A speaker that connects from a cached mDNS
         // entry of an earlier run addresses that run's JID, not ours. We answer either
         // way; the value is recorded so a failed run shows it.
         let to_jid = extract_attr(&initial, "to").unwrap_or_default();
-        if to_jid == our_jid {
+        let addressed_to_us = to_jid == our_jid;
+        if addressed_to_us {
             open.mark_addressed_to_us();
             info!("inbound stream is addressed to our current JID");
         } else {
@@ -1154,6 +1423,17 @@ mod tokio_impl {
                         .await
                         .map_err(BeoMozartError::Io)?;
                 }
+                // The last stanza of the speaker's handshake burst is its
+                // negotiation-request; our reply to it is on the wire now. A
+                // stream addressed to a stale JID never counts (the cap covers it).
+                // `_notification-subscribe` is no signal: the speaker sends it only
+                // after our ConnectRequest.
+                if addressed_to_us
+                    && stanza.contains("negotiation-request")
+                    && extract_attr(&stanza, "type").as_deref() == Some("get")
+                {
+                    ctx.shared.set_handshake_done();
+                }
                 match iq_result {
                     Some(IqResult::Session(info)) => {
                         info!(
@@ -1195,6 +1475,16 @@ mod tokio_impl {
         if text.contains("disco#info") && extract_attr(text, "type").as_deref() == Some("get") {
             info!("speaker sent its own disco#info request on the outbound connection");
         }
+        // The speaker's reply to the test-only subscribe probe: matched by iq id and
+        // only logged, never parsed further or acted on. `{:?}` escapes peer text.
+        if extract_attr(text, "id").as_deref() == Some(NOTIFICATION_SUBSCRIBE_PROBE_ID) {
+            if let Some(t @ ("result" | "error")) = extract_attr(text, "type").as_deref() {
+                info!(
+                    "speaker replied to the notification subscribe probe (test-only): type={:?}, stanza={:?}",
+                    t, text
+                );
+            }
+        }
         let (responses, iq_result) = handle_iq(text, target_jid, our_jid, speaker_ip);
         for resp in &responses {
             let _ = stream.write_all(resp.as_bytes()).await;
@@ -1230,6 +1520,7 @@ mod tokio_impl {
         target_jid: &str,
         session_tx: mpsc::Sender<XmppSessionInfo>,
         shared: Arc<SessionShared>,
+        notification_subscribe: bool,
     ) -> Result<(), BeoMozartError> {
         let mut shutdown = shared.shutdown_rx();
         let mut stream = tokio::select! {
@@ -1237,6 +1528,8 @@ mod tokio_impl {
             _ = wait_shutdown(&mut shutdown) => return Ok(()),
         };
         info!("outbound XMPP connected to {}", addr);
+        let _open = OutboundGuard::new(Arc::clone(&shared));
+        set_liveness(&stream, &shared, "outbound");
 
         // Send stream:stream.
         let ss = build_stream_stream(our_jid, target_jid);
@@ -1250,6 +1543,8 @@ mod tokio_impl {
         let mut sbuf = StanzaBuffer::new();
         let mut buf = vec![0u8; 8192];
         let mut closing = false;
+        // The test-only subscribe probe goes out once.
+        let mut probe_sent = false;
 
         'work: {
             // Read and handle the speaker's response.
@@ -1312,6 +1607,7 @@ mod tokio_impl {
                 .await
                 .map_err(BeoMozartError::Io)?;
             info!("ConnectRequest sent");
+            shared.mark(TimingMark::ConnectRequestSent);
 
             // Keep reading all IQs for the whole session. The 2026-12-01 live
             // runs against a Beosound Level had the speaker's own disco#info,
@@ -1351,6 +1647,22 @@ mod tokio_impl {
                         &shared,
                     )
                     .await;
+                    // Subscribe probe: right after the speaker's `<connected>` reply.
+                    if notification_subscribe && !probe_sent && text.contains("<connected>") {
+                        probe_sent = true;
+                        let probe = build_notification_subscribe_set(
+                            NOTIFICATION_SUBSCRIBE_PROBE_ID,
+                            target_jid,
+                            our_jid,
+                        );
+                        match stream.write_all(probe.as_bytes()).await {
+                            Ok(()) => info!(
+                                "notification subscribe sent to the speaker (test-only, id={})",
+                                NOTIFICATION_SUBSCRIBE_PROBE_ID
+                            ),
+                            Err(e) => warn!("notification subscribe probe write failed: {}", e),
+                        }
+                    }
                 }
             }
         }
@@ -1402,6 +1714,36 @@ mod tokio_impl {
             self.shared.left_tx.subscribe()
         }
 
+        /// Watch that turns `true` when every connection to the speaker has ended
+        /// with no Disconnect: the speaker closed or reset them (a reboot that sends
+        /// FIN or RST), or the kernel dropped them as dead.
+        ///
+        /// A speaker that loses power or drops off Wi-Fi sends no FIN and no RST, so
+        /// the connections stay half-open. A live power cut of one Beosound Emerge
+        /// (held session, firmware 6.5.0.26, one run) with library code that had no
+        /// liveness settings never turned this `true`. TCP keepalive and
+        /// `TCP_USER_TIMEOUT` are now set on every connection (see the module
+        /// documentation), so a blocked read is designed to fail at most about 25 s
+        /// after the last packet from the speaker, and this turns `true` 2 s later
+        /// (the debounce below), about 27 s in all. That path is not yet measured
+        /// against a real power cut.
+        ///
+        /// "Every connection" is the outbound connection plus every inbound
+        /// connection the speaker opened to our listener. The value is set once the
+        /// last of them has closed after the session was established and no
+        /// connection was open for 2 s (a speaker that closes a connection and opens
+        /// a replacement does not lose the link), and only if our own teardown had
+        /// not begun ([`XmppSession::close`], [`XmppSession::detach`] or dropping the
+        /// handle), the speaker did not send a Disconnect ([`XmppSession::speaker_left`]
+        /// stays `false`), and we sent none. It never turns back to `false`; a
+        /// Disconnect that arrives afterwards does not reset it.
+        ///
+        /// This is a signal only. Its consumer is the session supervisor, which
+        /// turns it into an ended session with an error.
+        pub fn connections_lost(&self) -> watch::Receiver<bool> {
+            self.shared.lost_tx.subscribe()
+        }
+
         /// End the session: send one Disconnect IQ, then close both streams.
         ///
         /// The Disconnect (`beocore.player.1`, `connectionId` = the session id
@@ -1437,6 +1779,7 @@ mod tokio_impl {
         /// process. Sends nothing; the connections are never closed by us.
         pub fn detach(mut self) -> XmppSessionInfo {
             self.finished = true;
+            self.shared.released.store(true, Ordering::SeqCst);
             self.info.clone()
         }
     }
@@ -1471,11 +1814,57 @@ mod tokio_impl {
         })
     }
 
+    /// Cap of the outbound wait, 5 s: the length of the fixed wait it replaced.
+    ///
+    /// Test and tool plumbing, not API. A session's outbound wait ends on the
+    /// speaker's handshake and never lasts longer than this, so a speaker whose
+    /// handshake does not come is connected to no later than with the fixed
+    /// wait. In the live A/B of 2026-12-14 (Beosound Emerge 2738 and Beosound
+    /// Level 6476, firmware 6.5.0.26; docs/session-flow.md, section 18) the cap
+    /// was reached in 1 of 11 runs: the Level had opened no stream addressed to
+    /// our JID, and that run got no session-request.
+    #[doc(hidden)]
+    pub const OUTBOUND_WAIT_CAP: Duration = Duration::from_secs(5);
+
+    /// How long the XMPP start waits before it connects outbound to the speaker.
+    ///
+    /// Test and tool plumbing, not API: the variants exist for A/B runs of the
+    /// session start. A session runs [`OutboundWait::UntilHandshake`] with
+    /// [`OUTBOUND_WAIT_CAP`] as its cap; the live test behind that choice is
+    /// described at `WaitVariants::default` in the `session` module.
+    /// [`OutboundWait::default`] is that variant.
+    #[doc(hidden)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum OutboundWait {
+        /// Sleep for the given time, whatever the speaker does (5 s was the
+        /// behaviour before the event wait; loopback tests pass zero).
+        Fixed(Duration),
+        /// End when the speaker's handshake burst is over, or at `cap`.
+        UntilHandshake {
+            /// Longest time to wait for the handshake.
+            cap: Duration,
+        },
+        /// Do not wait. In the live A/B of 2026-12-14 no run with it got a
+        /// session-request (8 of 8, on a Beosound Emerge 2738 and a Beosound
+        /// Level 6476): the ConnectRequest went out before the speaker had
+        /// connected inbound.
+        Immediate,
+    }
+
+    impl Default for OutboundWait {
+        fn default() -> Self {
+            OutboundWait::UntilHandshake {
+                cap: OUTBOUND_WAIT_CAP,
+            }
+        }
+    }
+
     /// Run the full two-connection XMPP session and return a live handle.
     ///
     /// Architecture (two-connection pattern from Beolink protocol):
     /// 1. Bind :5222 and run the accept loop (handles inbound connections)
-    /// 2. Wait 5s for speaker to discover us via mDNS and connect
+    /// 2. Wait for the speaker to discover us via mDNS and finish its handshake
+    ///    (at most 5 s)
     /// 3. Spawn outbound task (ConnectRequest to speaker:5222)
     /// 4. Wait up to 60s for session-request from either connection
     ///
@@ -1505,6 +1894,115 @@ mod tokio_impl {
         speaker_jid: &str,
         reverse_handshake: bool,
     ) -> Result<XmppSession, BeoMozartError> {
+        start_xmpp_session_bound(
+            speaker_ip,
+            our_jid,
+            speaker_jid,
+            reverse_handshake,
+            false,
+            OutboundWait::default(),
+            None,
+        )
+        .await
+    }
+
+    /// [`start_xmpp_session_with_reverse_handshake`] plus the test-only subscribe probe.
+    ///
+    /// Test-only. With `notification_subscribe` set, the outbound task sends one
+    /// leader-to-speaker `_notification-subscribe` iq
+    /// ([`build_notification_subscribe_set`]) on the outbound connection right after
+    /// the speaker's `<connected>` reply, and logs the speaker's reply. Whether a
+    /// speaker accepts, rejects or ignores it is the observation; nothing is acted
+    /// on. Production code uses [`start_xmpp_session`], which never sends it.
+    /// `beo-stream` selects this through `BEO_DEBUG_NOTIFICATION_SUBSCRIBE=1`.
+    #[doc(hidden)]
+    pub async fn start_xmpp_session_probe(
+        speaker_ip: &str,
+        our_jid: &str,
+        speaker_jid: &str,
+        reverse_handshake: bool,
+        notification_subscribe: bool,
+        timeline: Option<Arc<SessionTimeline>>,
+    ) -> Result<XmppSession, BeoMozartError> {
+        start_xmpp_session_bound(
+            speaker_ip,
+            our_jid,
+            speaker_jid,
+            reverse_handshake,
+            notification_subscribe,
+            OutboundWait::default(),
+            timeline,
+        )
+        .await
+    }
+
+    /// [`start_xmpp_session_probe`] with the outbound wait chosen by the caller.
+    ///
+    /// Test and tool plumbing, not API: the entry for the A/B variants of
+    /// the session start. `Session::with_wait_variants` and the example fill
+    /// `outbound_wait` from their test-only switch. The default
+    /// ([`OutboundWait::default`]) waits for the speaker's handshake and is capped
+    /// at [`OUTBOUND_WAIT_CAP`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)] // doc-hidden entry; one parameter per knob of the session start
+    pub async fn start_xmpp_session_waited(
+        speaker_ip: &str,
+        our_jid: &str,
+        speaker_jid: &str,
+        reverse_handshake: bool,
+        notification_subscribe: bool,
+        outbound_wait: OutboundWait,
+        timeline: Option<Arc<SessionTimeline>>,
+    ) -> Result<XmppSession, BeoMozartError> {
+        start_xmpp_session_bound(
+            speaker_ip,
+            our_jid,
+            speaker_jid,
+            reverse_handshake,
+            notification_subscribe,
+            outbound_wait,
+            timeline,
+        )
+        .await
+    }
+
+    /// [`start_xmpp_session_with_reverse_handshake`] that also records the XMPP
+    /// timing marks of the session start into `timeline`.
+    ///
+    /// This is the timed variant used by `Session` and by `beo-stream`. The marks it
+    /// sets are `xmpp_listener_ready`, `speaker_inbound_connected`,
+    /// `xmpp_outbound_delay_done`, `connect_request_sent` and
+    /// `session_request_received`.
+    #[doc(hidden)]
+    pub async fn start_xmpp_session_timed(
+        speaker_ip: &str,
+        our_jid: &str,
+        speaker_jid: &str,
+        reverse_handshake: bool,
+        timeline: Arc<SessionTimeline>,
+    ) -> Result<XmppSession, BeoMozartError> {
+        start_xmpp_session_bound(
+            speaker_ip,
+            our_jid,
+            speaker_jid,
+            reverse_handshake,
+            false,
+            OutboundWait::default(),
+            Some(timeline),
+        )
+        .await
+    }
+
+    /// Validate the target, bind :5222 and run the session.
+    async fn start_xmpp_session_bound(
+        speaker_ip: &str,
+        our_jid: &str,
+        speaker_jid: &str,
+        reverse_handshake: bool,
+        notification_subscribe: bool,
+        outbound_wait: OutboundWait,
+        timeline: Option<Arc<SessionTimeline>>,
+    ) -> Result<XmppSession, BeoMozartError> {
         let ip = validate_target(speaker_ip, our_jid, speaker_jid)?;
         let listener = TcpListener::bind("0.0.0.0:5222")
             .await
@@ -1516,27 +2014,33 @@ mod tokio_impl {
             speaker_ip,
             our_jid,
             speaker_jid,
-            Duration::from_secs(5),
+            outbound_wait,
             reverse_handshake,
+            notification_subscribe,
+            timeline,
         )
         .await
     }
 
     /// [`start_xmpp_session`] over an already-bound listener and an explicit
-    /// outbound address, with a configurable delay before the outbound
-    /// connection (zero in loopback tests).
+    /// outbound address, with a configurable wait before the outbound
+    /// connection: a fixed time (zero in loopback tests), no wait, or the
+    /// speaker's handshake with a cap ([`OutboundWait`]).
+    #[allow(clippy::too_many_arguments)] // private; one parameter per knob of the session start
     async fn start_xmpp_session_with(
         listener: TcpListener,
         outbound_addr: SocketAddr,
         speaker_ip: &str,
         our_jid: &str,
         speaker_jid: &str,
-        outbound_delay: Duration,
+        outbound_wait: OutboundWait,
         reverse_handshake: bool,
+        notification_subscribe: bool,
+        timeline: Option<Arc<SessionTimeline>>,
     ) -> Result<XmppSession, BeoMozartError> {
         let server_ip = validate_target(speaker_ip, our_jid, speaker_jid)?;
 
-        let shared = SessionShared::new();
+        let shared = SessionShared::new(timeline);
         // Failure or cancellation of this future must not leak live connections.
         let mut guard = ShutdownOnDrop(Some(Arc::clone(&shared)));
         let (session_tx, mut session_rx) = mpsc::channel(1);
@@ -1549,14 +2053,52 @@ mod tokio_impl {
             Arc::clone(&shared),
             reverse_handshake,
         );
+        // The listener is already bound; mark before the accept loop can see a peer.
+        shared.mark(TimingMark::XmppListenerReady);
+        // Subscribe before the accept loop runs; the signal is held state, so a
+        // handshake that ends before the wait begins ends the wait at once.
+        let mut handshake = shared.handshake_rx();
         shared.spawn(run_xmpp_server_on(listener, ctx));
 
         // Step 2: wait for the speaker to discover us via mDNS and connect.
-        info!(
-            "waiting {:?} for speaker to discover mDNS and connect...",
-            outbound_delay
-        );
-        tokio::time::sleep(outbound_delay).await;
+        match outbound_wait {
+            OutboundWait::Fixed(d) => {
+                info!(
+                    "waiting {:?} for speaker to discover mDNS and connect...",
+                    d
+                );
+                tokio::time::sleep(d).await;
+                info!("outbound wait: fixed {:?}", d);
+            }
+            OutboundWait::Immediate => {
+                info!("outbound wait skipped (immediate)");
+            }
+            OutboundWait::UntilHandshake { cap } => {
+                info!(
+                    "waiting for the speaker's handshake (cap {:?}) before connecting outbound...",
+                    cap
+                );
+                let began = tokio::time::Instant::now();
+                // One outcome: the timeout or the signal decides, never both.
+                let ended_on_handshake = tokio::time::timeout(cap, handshake.wait_for(|v| *v))
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false);
+                if ended_on_handshake {
+                    info!(
+                        "outbound wait ended on the speaker handshake after {} ms",
+                        began.elapsed().as_millis()
+                    );
+                } else {
+                    info!(
+                        "outbound wait reached its {:?} cap without the speaker handshake; \
+                         connecting outbound as before",
+                        cap
+                    );
+                }
+            }
+        }
+        shared.mark(TimingMark::XmppOutboundDelayDone);
 
         let target_jid = speaker_jid.to_string();
         info!("target JID: {}", target_jid);
@@ -1572,6 +2114,7 @@ mod tokio_impl {
                 &target_jid,
                 session_tx,
                 outbound_shared,
+                notification_subscribe,
             )
             .await
             {
@@ -1582,6 +2125,7 @@ mod tokio_impl {
         // Step 4: wait for session-request from either server or outbound task.
         match tokio::time::timeout(Duration::from_secs(60), session_rx.recv()).await {
             Ok(Some(info)) => {
+                shared.mark(TimingMark::SessionRequestReceived);
                 info!(
                     "SESSION ESTABLISHED: {}:{}",
                     info.receiver_address, info.receiver_port
@@ -1618,11 +2162,11 @@ mod tokio_impl {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
 
-        const TARGET_JID: &str = "6476.0000001.12345678@products.bang-olufsen.com";
-        const OUR_TEST_JID: &str = "9999.0000001.00000001@products.bang-olufsen.com";
+        pub(crate) const TARGET_JID: &str = "6476.0000001.12345678@products.bang-olufsen.com";
+        pub(crate) const OUR_TEST_JID: &str = "9999.0000001.00000001@products.bang-olufsen.com";
 
         fn session_request_iq(id: &str) -> String {
             format!(
@@ -1635,15 +2179,15 @@ mod tokio_impl {
                 OUR_TEST_JID,
                 speaker_ip.parse().unwrap(),
                 tx,
-                SessionShared::new(),
+                SessionShared::new(None),
                 true,
             )
         }
 
-        const IO_TIMEOUT: Duration = Duration::from_secs(3);
+        pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
         /// Read from `s` into `acc` until `acc` contains `needle`.
-        async fn read_until(s: &mut TcpStream, acc: &mut String, needle: &str) {
+        pub(crate) async fn read_until(s: &mut TcpStream, acc: &mut String, needle: &str) {
             let mut chunk = vec![0u8; 4096];
             while !acc.contains(needle) {
                 let n = tokio::time::timeout(IO_TIMEOUT, s.read(&mut chunk))
@@ -1659,7 +2203,7 @@ mod tokio_impl {
         }
 
         /// Read from `s` until EOF, returning everything received.
-        async fn read_to_eof(s: &mut TcpStream) -> String {
+        pub(crate) async fn read_to_eof(s: &mut TcpStream) -> String {
             let mut out = String::new();
             let mut chunk = vec![0u8; 4096];
             loop {
@@ -1675,18 +2219,31 @@ mod tokio_impl {
         }
 
         /// A fake target speaker wired to a live `XmppSession` over loopback.
-        struct Loopback {
+        pub(crate) struct Loopback {
             /// Speaker end of the connection it opened to our listener.
-            inbound: TcpStream,
+            pub(crate) inbound: TcpStream,
             /// Speaker end of the connection we opened to it.
-            outbound: TcpStream,
-            session: XmppSession,
+            pub(crate) outbound: TcpStream,
+            pub(crate) session: XmppSession,
         }
 
         /// Run the full handshake against `start_xmpp_session_with`: the fake
         /// speaker accepts our outbound connection, connects inbound as the
         /// target, answers the handshake and sends a session-request.
-        async fn establish_loopback() -> Loopback {
+        pub(crate) async fn establish_loopback() -> Loopback {
+            establish_loopback_timed(None).await
+        }
+
+        /// [`establish_loopback`] with an optional timeline on the session.
+        async fn establish_loopback_timed(timeline: Option<Arc<SessionTimeline>>) -> Loopback {
+            establish_loopback_with(false, timeline).await
+        }
+
+        /// [`establish_loopback_timed`] with the test-only subscribe probe switchable.
+        async fn establish_loopback_with(
+            notification_subscribe: bool,
+            timeline: Option<Arc<SessionTimeline>>,
+        ) -> Loopback {
             let spk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let spk_addr = spk_listener.local_addr().unwrap();
             let our_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1697,8 +2254,10 @@ mod tokio_impl {
                 "127.0.0.1",
                 OUR_TEST_JID,
                 TARGET_JID,
-                Duration::ZERO,
+                OutboundWait::Fixed(Duration::ZERO),
                 true,
+                notification_subscribe,
+                timeline,
             ));
             let preamble = build_stream_stream(TARGET_JID, OUR_TEST_JID);
 
@@ -1732,6 +2291,287 @@ mod tokio_impl {
                 outbound,
                 session,
             }
+        }
+
+        #[tokio::test]
+        async fn test_loopback_session_sets_xmpp_timing_marks() {
+            let timeline = Arc::new(SessionTimeline::new());
+            let lb = establish_loopback_timed(Some(Arc::clone(&timeline))).await;
+
+            let get = |m: TimingMark| {
+                timeline
+                    .get(m)
+                    .unwrap_or_else(|| panic!("mark {} not set", m.name()))
+            };
+            let ready = get(TimingMark::XmppListenerReady);
+            let delay_done = get(TimingMark::XmppOutboundDelayDone);
+            let connect_sent = get(TimingMark::ConnectRequestSent);
+            let inbound = get(TimingMark::SpeakerInboundConnected);
+            let request = get(TimingMark::SessionRequestReceived);
+
+            assert!(ready <= delay_done);
+            assert!(ready <= connect_sent);
+            assert!(ready <= inbound);
+            assert!(ready <= request);
+            assert!(request >= connect_sent);
+            assert!(request >= inbound);
+            // Marks the XMPP code must not set.
+            assert!(timeline.get(TimingMark::FirstSptpDelayReq).is_none());
+            assert!(timeline.get(TimingMark::MdnsAdvertised).is_none());
+            drop(lb);
+        }
+
+        // ── Outbound wait (real time, real loopback sockets) ─────────────
+        //
+        // Real sleeps and short caps, not `start_paused`: a paused clock jumps to
+        // the cap while socket data is still in flight.
+
+        /// A session start under test with a fake speaker that has not connected yet.
+        struct WaitRun {
+            spk_listener: TcpListener,
+            our_addr: SocketAddr,
+            timeline: Arc<SessionTimeline>,
+            start: JoinHandle<Result<XmppSession, BeoMozartError>>,
+            began: tokio::time::Instant,
+        }
+
+        /// Start `start_xmpp_session_with` with `wait` over loopback listeners.
+        async fn start_waited(wait: OutboundWait, reverse_handshake: bool) -> WaitRun {
+            let spk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let spk_addr = spk_listener.local_addr().unwrap();
+            let our_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let our_addr = our_listener.local_addr().unwrap();
+            let timeline = Arc::new(SessionTimeline::new());
+            let began = tokio::time::Instant::now();
+            let start = tokio::spawn(start_xmpp_session_with(
+                our_listener,
+                spk_addr,
+                "127.0.0.1",
+                OUR_TEST_JID,
+                TARGET_JID,
+                wait,
+                reverse_handshake,
+                false,
+                Some(Arc::clone(&timeline)),
+            ));
+            WaitRun {
+                spk_listener,
+                our_addr,
+                timeline,
+                start,
+                began,
+            }
+        }
+
+        /// The fake speaker connects inbound with a stream header addressed to
+        /// `to_jid` and reads our stream header (and, with the reverse handshake
+        /// on, our negotiation-request, the end of our burst).
+        async fn connect_inbound(run: &WaitRun, to_jid: &str, our_burst: bool) -> TcpStream {
+            let mut inbound = TcpStream::connect(run.our_addr).await.unwrap();
+            inbound
+                .write_all(build_stream_stream(TARGET_JID, to_jid).as_bytes())
+                .await
+                .unwrap();
+            let mut acc = String::new();
+            let needle = if our_burst {
+                "negotiation-request"
+            } else {
+                "<stream:stream"
+            };
+            read_until(&mut inbound, &mut acc, needle).await;
+            inbound
+        }
+
+        /// The fake speaker sends its own negotiation-request (type get) on `inbound`.
+        async fn send_speaker_negotiation_request(inbound: &mut TcpStream) {
+            inbound
+                .write_all(
+                    build_negotiation_request_query("7", OUR_TEST_JID, TARGET_JID).as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        /// Accept our outbound connection and read its ConnectRequest. Returns the
+        /// speaker end and the time from the start of the run.
+        async fn accept_outbound(run: &WaitRun) -> (TcpStream, Duration) {
+            let (mut outbound, _) = tokio::time::timeout(IO_TIMEOUT, run.spk_listener.accept())
+                .await
+                .expect("timed out waiting for our outbound connection")
+                .unwrap();
+            let mut acc = String::new();
+            read_until(&mut outbound, &mut acc, "<stream:stream").await;
+            outbound
+                .write_all(build_stream_stream(TARGET_JID, OUR_TEST_JID).as_bytes())
+                .await
+                .unwrap();
+            read_until(&mut outbound, &mut acc, "ConnectRequest").await;
+            (outbound, run.began.elapsed())
+        }
+
+        /// End the run: the speaker sends its session-request on `inbound`, the
+        /// start returns, the session is closed.
+        async fn finish_wait_run(run: WaitRun, mut inbound: TcpStream, _outbound: TcpStream) {
+            inbound
+                .write_all(session_request_iq("4").as_bytes())
+                .await
+                .unwrap();
+            let session = tokio::time::timeout(IO_TIMEOUT, run.start)
+                .await
+                .expect("timed out starting session")
+                .unwrap()
+                .expect("start_xmpp_session_with failed");
+            tokio::time::timeout(Duration::from_secs(5), session.close())
+                .await
+                .expect("close timed out")
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn test_outbound_wait_ends_on_speaker_handshake() {
+            let run = start_waited(
+                OutboundWait::UntilHandshake {
+                    cap: OUTBOUND_WAIT_CAP,
+                },
+                true,
+            )
+            .await;
+            let mut inbound = connect_inbound(&run, OUR_TEST_JID, true).await;
+            send_speaker_negotiation_request(&mut inbound).await;
+
+            let (outbound, elapsed) = accept_outbound(&run).await;
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "the outbound connect must follow the handshake, not the 5 s cap: {elapsed:?}"
+            );
+
+            let t = &run.timeline;
+            let inbound_at = t
+                .get(TimingMark::SpeakerInboundConnected)
+                .expect("inbound mark");
+            let handshake_at = t
+                .get(TimingMark::SpeakerHandshakeDone)
+                .expect("handshake mark");
+            let delay_at = t
+                .get(TimingMark::XmppOutboundDelayDone)
+                .expect("delay mark");
+            let sent_at = t.get(TimingMark::ConnectRequestSent).expect("connect mark");
+            assert!(inbound_at <= handshake_at);
+            assert!(handshake_at <= delay_at, "the wait ends on the handshake");
+            assert!(delay_at <= sent_at);
+            finish_wait_run(run, inbound, outbound).await;
+        }
+
+        #[tokio::test]
+        async fn test_outbound_wait_falls_back_to_the_cap_without_a_handshake() {
+            let cap = Duration::from_millis(300);
+            let run = start_waited(OutboundWait::UntilHandshake { cap }, true).await;
+
+            let (outbound, elapsed) = accept_outbound(&run).await;
+            assert!(
+                elapsed >= cap,
+                "no handshake came, so the wait must run to its cap: {elapsed:?}"
+            );
+            let t = &run.timeline;
+            assert!(
+                t.get(TimingMark::SpeakerHandshakeDone).is_none(),
+                "no handshake, no mark"
+            );
+            assert!(t.get(TimingMark::XmppOutboundDelayDone).is_some());
+
+            let inbound = connect_inbound(&run, OUR_TEST_JID, true).await;
+            finish_wait_run(run, inbound, outbound).await;
+        }
+
+        #[tokio::test]
+        async fn test_outbound_wait_immediate_does_not_wait() {
+            let run = start_waited(OutboundWait::Immediate, true).await;
+            let (outbound, elapsed) = accept_outbound(&run).await;
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "immediate must connect at once: {elapsed:?}"
+            );
+            assert!(run.timeline.get(TimingMark::SpeakerHandshakeDone).is_none());
+            let inbound = connect_inbound(&run, OUR_TEST_JID, true).await;
+            finish_wait_run(run, inbound, outbound).await;
+        }
+
+        #[tokio::test]
+        async fn test_outbound_wait_ignores_a_handshake_on_a_stale_addressed_stream() {
+            // session-flow.md section 14: a speaker that connects from a cached mDNS entry
+            // addresses an earlier run's JID. Its negotiation round must not end the wait.
+            let cap = Duration::from_millis(300);
+            let run = start_waited(OutboundWait::UntilHandshake { cap }, true).await;
+            let stale = "9999.0000001.00000002@products.bang-olufsen.com";
+            let mut inbound = connect_inbound(&run, stale, true).await;
+            send_speaker_negotiation_request(&mut inbound).await;
+            // Our reply is on the wire: the request was handled, and still no signal.
+            let mut acc = String::new();
+            read_until(&mut inbound, &mut acc, "negotiation-result").await;
+
+            let (outbound, elapsed) = accept_outbound(&run).await;
+            assert!(
+                elapsed >= cap,
+                "a stale-addressed handshake must not end the wait: {elapsed:?}"
+            );
+            assert!(run.timeline.get(TimingMark::SpeakerHandshakeDone).is_none());
+            finish_wait_run(run, inbound, outbound).await;
+        }
+
+        #[tokio::test]
+        async fn test_outbound_wait_ends_on_the_speaker_request_with_the_reverse_handshake_off() {
+            let run = start_waited(
+                OutboundWait::UntilHandshake {
+                    cap: OUTBOUND_WAIT_CAP,
+                },
+                false,
+            )
+            .await;
+            let mut inbound = connect_inbound(&run, OUR_TEST_JID, false).await;
+            send_speaker_negotiation_request(&mut inbound).await;
+
+            let (outbound, elapsed) = accept_outbound(&run).await;
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "the speaker's own request ends the wait with the reverse handshake off: {elapsed:?}"
+            );
+            assert!(run.timeline.get(TimingMark::SpeakerHandshakeDone).is_some());
+            finish_wait_run(run, inbound, outbound).await;
+        }
+
+        #[tokio::test]
+        async fn test_outbound_wait_handshake_at_the_cap_ends_the_wait_once() {
+            // Backstop: the handshake lands about when the cap expires. The timer and
+            // the channel have no fixed order at that instant, so the test asserts one
+            // end whichever wins: one outbound connection, and an end mark at the cap
+            // (not before it, and not a second cap later). Counting the end marks would
+            // prove nothing: the timeline keeps one slot per mark and the first write wins.
+            let cap = Duration::from_millis(300);
+            let run = start_waited(OutboundWait::UntilHandshake { cap }, true).await;
+            let mut inbound = connect_inbound(&run, OUR_TEST_JID, true).await;
+            tokio::time::sleep_until(run.began + cap).await;
+            send_speaker_negotiation_request(&mut inbound).await;
+
+            let (outbound, _) = accept_outbound(&run).await;
+            // No second outbound connection follows.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), run.spk_listener.accept())
+                    .await
+                    .is_err(),
+                "a second outbound connection was opened"
+            );
+            // The timeline starts before `began` and the handshake is sent at
+            // `began + cap`, so either end of the wait lies at or after the cap.
+            let end = run
+                .timeline
+                .get(TimingMark::XmppOutboundDelayDone)
+                .expect("the wait must write its end mark");
+            assert!(end >= cap, "the wait ended before its cap: {end:?}");
+            assert!(
+                end < cap * 2,
+                "the wait must end at the cap, not start over: {end:?}"
+            );
+            finish_wait_run(run, inbound, outbound).await;
         }
 
         #[tokio::test]
@@ -1770,6 +2610,49 @@ mod tokio_impl {
             assert!(!outbound.contains("Disconnect"), "got: {outbound}");
         }
 
+        /// The fake speaker answers the ConnectRequest on the outbound connection twice
+        /// (a repeat must not repeat the probe), then collects what we send for `window`.
+        async fn outbound_after_connected(lb: &mut Loopback, window: Duration) -> String {
+            let connected = format!(
+                r#"<iq id="99" to="{OUR_TEST_JID}" from="{TARGET_JID}" type="result"><ConnectRequest xmlns="beocore.player.1"><connected>1</connected></ConnectRequest></iq>"#
+            );
+            lb.outbound.write_all(connected.as_bytes()).await.unwrap();
+            lb.outbound.write_all(connected.as_bytes()).await.unwrap();
+            let mut acc = String::new();
+            let mut chunk = vec![0u8; 4096];
+            let deadline = tokio::time::Instant::now() + window;
+            while let Ok(r) = tokio::time::timeout_at(deadline, lb.outbound.read(&mut chunk)).await
+            {
+                let n = r.unwrap();
+                assert!(n > 0, "peer closed unexpectedly, got: {acc}");
+                acc.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+            acc
+        }
+
+        #[tokio::test]
+        async fn test_outbound_sends_notification_subscribe_when_enabled() {
+            let mut lb = establish_loopback_with(true, None).await;
+            let acc = outbound_after_connected(&mut lb, Duration::from_millis(700)).await;
+            assert_eq!(
+                acc.matches("<_notification-subscribe ").count(),
+                1,
+                "got: {acc}"
+            );
+            let want = build_notification_subscribe_set("beo-nsub-1", TARGET_JID, OUR_TEST_JID);
+            assert!(acc.contains(&want), "got: {acc}");
+            // Nothing but the probe: the outbound connection carries no other new stanza.
+            assert_eq!(acc.matches("<iq ").count(), 1, "got: {acc}");
+        }
+
+        #[tokio::test]
+        async fn test_outbound_sends_no_notification_subscribe_by_default() {
+            let mut lb = establish_loopback_with(false, None).await;
+            let acc = outbound_after_connected(&mut lb, Duration::from_millis(700)).await;
+            assert!(!acc.contains("_notification-subscribe"), "got: {acc}");
+            assert!(acc.is_empty(), "got: {acc}");
+        }
+
         #[tokio::test]
         async fn test_reverse_handshake_suppressed_sends_no_burst_and_still_establishes() {
             let spk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1782,8 +2665,10 @@ mod tokio_impl {
                 "127.0.0.1",
                 OUR_TEST_JID,
                 TARGET_JID,
-                Duration::ZERO,
+                OutboundWait::Fixed(Duration::ZERO),
                 false,
+                false,
+                None,
             ));
             let preamble = build_stream_stream(TARGET_JID, OUR_TEST_JID);
 
@@ -1847,8 +2732,10 @@ mod tokio_impl {
                 "127.0.0.1",
                 OUR_TEST_JID,
                 TARGET_JID,
-                Duration::ZERO,
+                OutboundWait::Fixed(Duration::ZERO),
                 true,
+                false,
+                None,
             ));
 
             let (mut outbound, _) = tokio::time::timeout(IO_TIMEOUT, spk_listener.accept())
@@ -2004,7 +2891,7 @@ mod tokio_impl {
             server.abort();
         }
 
-        fn disconnect_iq(id: &str) -> String {
+        pub(crate) fn disconnect_iq(id: &str) -> String {
             format!(
                 r#"<iq id="{id}" to="{OUR_TEST_JID}" from="{TARGET_JID}" type="set"><Disconnect xmlns="beocore.player.1"><connectionId>sid</connectionId></Disconnect></iq>"#
             )
@@ -2160,6 +3047,284 @@ mod tokio_impl {
             assert!(!tail.contains("<connectionId>"), "got: {tail}");
         }
 
+        /// Wait (bounded) until the session counts `n` open speaker connections.
+        async fn wait_open_connections(session: &XmppSession, n: usize) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while session.shared.speaker_conns.load(Ordering::SeqCst) != n {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "open speaker connections did not reach {n}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn test_connections_lost_when_speaker_closes_all_without_disconnect() {
+            let lb = establish_loopback().await;
+            let mut lost = lb.session.connections_lost();
+            let left = lb.session.speaker_left();
+            assert!(!*lost.borrow());
+
+            let Loopback {
+                inbound,
+                outbound,
+                session,
+            } = lb;
+            drop(inbound);
+            drop(outbound);
+            // The debounce (2 s) plus margin.
+            tokio::time::timeout(Duration::from_secs(5), lost.wait_for(|l| *l))
+                .await
+                .expect("connections_lost did not turn true within 5 s")
+                .unwrap();
+            assert!(!*left.borrow(), "no Disconnect was sent");
+            drop(session);
+        }
+
+        #[tokio::test]
+        async fn test_connections_lost_false_after_speaker_disconnect() {
+            let mut lb = establish_loopback().await;
+            let lost = lb.session.connections_lost();
+            let mut left = lb.session.speaker_left();
+
+            lb.inbound
+                .write_all(disconnect_iq("77").as_bytes())
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), left.wait_for(|l| *l))
+                .await
+                .expect("speaker_left did not change within 1 s")
+                .unwrap();
+
+            let Loopback {
+                inbound,
+                outbound,
+                session,
+            } = lb;
+            drop(inbound);
+            drop(outbound);
+            wait_open_connections(&session, 0).await;
+            assert!(*left.borrow());
+            assert!(!*lost.borrow(), "a speaker Disconnect is not a lost link");
+            drop(session);
+        }
+
+        #[tokio::test]
+        async fn test_connections_lost_false_after_close() {
+            let lb = establish_loopback().await;
+            let lost = lb.session.connections_lost();
+
+            let Loopback {
+                inbound: _inbound,
+                outbound: _outbound,
+                session,
+            } = lb;
+            let probe = session.shared.clone();
+            tokio::time::timeout(Duration::from_secs(5), session.close())
+                .await
+                .expect("close timed out")
+                .unwrap();
+            assert_eq!(probe.speaker_conns.load(Ordering::SeqCst), 0);
+            assert!(!*lost.borrow(), "our own close is not a lost link");
+        }
+
+        #[tokio::test]
+        async fn test_connections_lost_false_while_one_connection_open() {
+            let lb = establish_loopback().await;
+            let mut lost = lb.session.connections_lost();
+
+            let Loopback {
+                inbound,
+                outbound,
+                session,
+            } = lb;
+            drop(outbound);
+            wait_open_connections(&session, 1).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), lost.wait_for(|l| *l))
+                    .await
+                    .is_err(),
+                "connections_lost turned true with one connection still open"
+            );
+            drop(inbound);
+            drop(session);
+        }
+
+        /// A shared state with a session id, as after the session ack.
+        fn shared_with_session() -> Arc<SessionShared> {
+            let shared = SessionShared::new(None);
+            shared.set_session_id("sid");
+            shared
+        }
+
+        /// The speaker closes its last connection and opens a replacement within
+        /// the grace: the link is not lost, however often that happens.
+        #[tokio::test(start_paused = true)]
+        async fn test_connections_lost_ignores_close_then_reopen() {
+            let shared = shared_with_session();
+            let lost = shared.lost_tx.subscribe();
+            shared.speaker_conn_opened();
+            shared.speaker_conn_closed(); // count 0: the timer starts
+            tokio::time::sleep(CONNECTIONS_LOST_GRACE / 2).await;
+            shared.speaker_conn_opened(); // the replacement
+            tokio::time::sleep(CONNECTIONS_LOST_GRACE * 2).await;
+            assert!(!*lost.borrow(), "a replacement connection kept the link");
+
+            // The replacement then closes for good: now the link is lost, after the grace.
+            shared.speaker_conn_closed();
+            tokio::time::sleep(CONNECTIONS_LOST_GRACE / 2).await;
+            assert!(!*lost.borrow(), "not before the grace is over");
+            tokio::time::sleep(CONNECTIONS_LOST_GRACE).await;
+            assert!(*lost.borrow(), "lost once nothing reopened");
+        }
+
+        /// A Disconnect or our own teardown inside the grace cancels the loss.
+        #[tokio::test(start_paused = true)]
+        async fn test_connections_lost_cancelled_by_end_inside_the_grace() {
+            let shared = shared_with_session();
+            let lost = shared.lost_tx.subscribe();
+            shared.speaker_conn_opened();
+            shared.speaker_conn_closed();
+            shared.mark_speaker_left();
+            tokio::time::sleep(CONNECTIONS_LOST_GRACE * 2).await;
+            assert!(
+                !*lost.borrow(),
+                "the speaker's Disconnect is not a lost link"
+            );
+
+            let shared = shared_with_session();
+            let lost = shared.lost_tx.subscribe();
+            shared.speaker_conn_opened();
+            shared.speaker_conn_closed();
+            shared.begin_shutdown();
+            tokio::time::sleep(CONNECTIONS_LOST_GRACE * 2).await;
+            assert!(!*lost.borrow(), "our own teardown is not a lost link");
+        }
+
+        /// A connected loopback pair: (client, accepted server end).
+        async fn tcp_pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+            (client.unwrap(), accepted.unwrap().0)
+        }
+
+        /// Both XMPP connections (the one we open and the one the speaker opens)
+        /// get the liveness options. This checks the plumbing only: that
+        /// `set_liveness` ran for each of them.
+        #[tokio::test]
+        async fn test_liveness_options_set_on_both_connections() {
+            let lb = establish_loopback().await;
+            assert_eq!(lb.session.shared.liveness_set.load(Ordering::SeqCst), 2);
+            drop(lb);
+        }
+
+        /// The options end up on the socket with the documented values.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn test_apply_liveness_sets_the_socket_options() {
+            let (client, _server) = tcp_pair().await;
+            apply_liveness(&client, &LIVENESS).unwrap();
+            let sock = socket2::SockRef::from(&client);
+            assert!(sock.keepalive().unwrap());
+            assert_eq!(sock.tcp_keepalive_time().unwrap(), LIVENESS.keepalive_idle);
+            assert_eq!(
+                sock.tcp_keepalive_interval().unwrap(),
+                LIVENESS.keepalive_interval
+            );
+            assert_eq!(
+                sock.tcp_keepalive_retries().unwrap(),
+                LIVENESS.keepalive_retries
+            );
+            assert_eq!(
+                sock.tcp_user_timeout().unwrap(),
+                Some(LIVENESS.user_timeout)
+            );
+            // The documented bound: idle + retries x interval.
+            let worst =
+                LIVENESS.keepalive_idle + LIVENESS.keepalive_interval * LIVENESS.keepalive_retries;
+            assert!(worst <= Duration::from_secs(25), "bound is {worst:?}");
+        }
+
+        /// With `TCP_USER_TIMEOUT` set, a write to a peer that never reads
+        /// (its window closes and stays closed) fails with a timeout instead of
+        /// blocking for the kernel default of about 15 minutes.
+        ///
+        /// Not covered: a peer that vanishes without answering anything. That
+        /// needs a firewall rule or an unplugged device; on loopback the kernel
+        /// of the other end always answers, so the keepalive probes of
+        /// [`LIVENESS`] are covered only by the read-back test above.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn test_user_timeout_fails_writes_to_a_stalled_peer() {
+            let listener = tokio::net::TcpSocket::new_v4().unwrap();
+            listener.set_recv_buffer_size(4096).unwrap();
+            listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let listener = listener.listen(1).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let sock = tokio::net::TcpSocket::new_v4().unwrap();
+            sock.set_send_buffer_size(4096).unwrap();
+            let (client, accepted) = tokio::join!(sock.connect(addr), listener.accept());
+            let mut client = client.unwrap();
+            let _stalled_peer = accepted.unwrap().0; // never reads
+
+            let short = Liveness {
+                user_timeout: Duration::from_secs(1),
+                ..LIVENESS
+            };
+            apply_liveness(&client, &short).unwrap();
+
+            let chunk = vec![0u8; 65536];
+            let started = tokio::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    client.write_all(&chunk).await?;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), std::io::Error>(())
+            })
+            .await
+            .expect("the write kept blocking: TCP_USER_TIMEOUT did not end it");
+            let err = result.expect_err("write to a stalled peer cannot succeed forever");
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "got: {err:?}");
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "took {:?}",
+                started.elapsed()
+            );
+        }
+
+        /// A connection error (not just EOF) on every connection ends the
+        /// session link: a reset read error counts as a close. This is the
+        /// path a keepalive or user-timeout failure takes.
+        #[tokio::test]
+        async fn test_connections_lost_when_every_connection_errors() {
+            let lb = establish_loopback().await;
+            let mut lost = lb.session.connections_lost();
+            let left = lb.session.speaker_left();
+
+            let Loopback {
+                inbound,
+                outbound,
+                session,
+            } = lb;
+            // Linger 0 makes the close an RST, so our reads fail with ECONNRESET.
+            for s in [&inbound, &outbound] {
+                socket2::SockRef::from(s)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+            }
+            drop(inbound);
+            drop(outbound);
+            tokio::time::timeout(Duration::from_secs(5), lost.wait_for(|l| *l))
+                .await
+                .expect("connections_lost did not turn true after a reset")
+                .unwrap();
+            assert!(!*left.borrow(), "no Disconnect was sent");
+            drop(session);
+        }
+
         #[test]
         fn test_validate_target_rejects_xml_unsafe_jids() {
             assert!(validate_target("127.0.0.1", OUR_TEST_JID, TARGET_JID).is_ok());
@@ -2187,8 +3352,10 @@ mod tokio_impl {
                 "127.0.0.1",
                 OUR_TEST_JID,
                 "bad\"jid@host",
-                Duration::ZERO,
+                OutboundWait::Fixed(Duration::ZERO),
                 true,
+                false,
+                None,
             )
             .await;
             assert!(
@@ -2313,6 +3480,34 @@ mod tests {
         assert!(ok("999", "", "c@d", "sid").is_err());
         assert!(ok("999", "a@b", "", "sid").is_err());
         assert!(ok("999", r#"a"b"#, "c@d", "sid").is_err());
+    }
+
+    // ── Notification subscribe probe builder ──────────────────────────────
+
+    #[test]
+    fn test_notification_subscribe_set_builder() {
+        let built = build_notification_subscribe_set("beo-nsub-1", "spk@jid", "lead@jid");
+        // docs/session-flow.md section 6.1 body, roles swapped, whitespace removed.
+        let expected = concat!(
+            r#"<iq id="beo-nsub-1" to="spk@jid" from="lead@jid" type="set">"#,
+            r#"<_notification-subscribe xmlns="beocore.notifications.1">"#,
+            r#"<_notification-filter><Filter><Filter>"#,
+            r#"<includeKindFilter><item>playing</item><item>source</item></includeKindFilter>"#,
+            r#"<excludeTypeFilter></excludeTypeFilter>"#,
+            r#"</Filter></Filter></_notification-filter>"#,
+            r#"</_notification-subscribe></iq>"#
+        );
+        assert_eq!(built, expected);
+
+        // Special characters in the attribute values are escaped.
+        let esc = build_notification_subscribe_set(r#"a"b"#, "x<y&z", r#"p"q>"#);
+        assert!(
+            esc.starts_with(
+                r#"<iq id="a&quot;b" to="x&lt;y&amp;z" from="p&quot;q&gt;" type="set">"#
+            ),
+            "got: {esc}"
+        );
+        assert!(!esc.contains(r#"a"b"#));
     }
 
     // ── StanzaBuffer tests ────────────────────────────────────────────────

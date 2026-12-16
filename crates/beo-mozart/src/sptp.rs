@@ -131,9 +131,11 @@ pub async fn run_sptp_responder(
 ///
 /// ## Logging
 ///
-/// Logs the first 3 requests and every 50th thereafter to avoid log spam.
-/// The listener sets the request rate and it varies; the reference capture
-/// holds 75 Delay_Req in 70.8 s (docs/sptp-clock.md).
+/// Every accepted request is logged at `debug` level (`SPTP: req from ... seq=...`),
+/// none at `info`; the `listening` line stays at `info`. A
+/// [`Session`][crate::session::Session] adds one `clock liveness` info line every
+/// 10 minutes with the request total. The listener sets the request rate and it
+/// varies; the reference capture holds 75 Delay_Req in 70.8 s (docs/sptp-clock.md).
 ///
 /// ## I/O errors
 ///
@@ -148,8 +150,56 @@ pub async fn run_sptp_responder_on(
     socket: tokio::net::UdpSocket,
     clock: std::sync::Arc<crate::clock::BridgeClock>,
 ) -> Result<(), BeoMozartError> {
+    run_sptp_responder_inner(socket, clock, None, None).await
+}
+
+/// [`run_sptp_responder_on`] that also marks `first_sptp_delay_req` on `timeline`.
+///
+/// This is the timed variant used by `Session` and by `beo-stream`. The mark is set
+/// when the first Delay_Req that passes the length and message-type filter arrives;
+/// later requests leave it unchanged.
+///
+/// Requires the `tokio` feature.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+pub async fn run_sptp_responder_timed(
+    socket: tokio::net::UdpSocket,
+    clock: std::sync::Arc<crate::clock::BridgeClock>,
+    timeline: std::sync::Arc<crate::timing::SessionTimeline>,
+) -> Result<(), BeoMozartError> {
+    run_sptp_responder_inner(socket, clock, Some(timeline), None).await
+}
+
+/// [`run_sptp_responder_on`] with the optional hooks of a [`Session`][crate::session::Session]:
+/// the timeline that gets `first_sptp_delay_req` and the shared
+/// [`ClockStats`][crate::ptp_master::ClockStats] that counts every accepted
+/// Delay_Req.
+///
+/// Test and tool plumbing, not API. The public entry points keep their
+/// signatures and pass no stats.
+///
+/// Requires the `tokio` feature.
+#[doc(hidden)]
+#[cfg(feature = "tokio")]
+pub async fn run_sptp_responder_hooked(
+    socket: tokio::net::UdpSocket,
+    clock: std::sync::Arc<crate::clock::BridgeClock>,
+    timeline: Option<std::sync::Arc<crate::timing::SessionTimeline>>,
+    stats: Option<std::sync::Arc<crate::ptp_master::ClockStats>>,
+) -> Result<(), BeoMozartError> {
+    run_sptp_responder_inner(socket, clock, timeline, stats).await
+}
+
+#[cfg(feature = "tokio")]
+async fn run_sptp_responder_inner(
+    socket: tokio::net::UdpSocket,
+    clock: std::sync::Arc<crate::clock::BridgeClock>,
+    timeline: Option<std::sync::Arc<crate::timing::SessionTimeline>>,
+    stats: Option<std::sync::Arc<crate::ptp_master::ClockStats>>,
+) -> Result<(), BeoMozartError> {
     use crate::ptp_master::{send_tolerant, IoErrorStreak, MAX_CONSECUTIVE_CLOCK_IO_ERRORS};
-    use tracing::info;
+    use crate::timing::TimingMark;
+    use tracing::{debug, info};
 
     info!(
         "SPTP: responder listening on :{}",
@@ -157,7 +207,6 @@ pub async fn run_sptp_responder_on(
     );
 
     let mut buf = [0u8; 64];
-    let mut count: u64 = 0;
     let mut sends = IoErrorStreak::new("SPTP send", MAX_CONSECUTIVE_CLOCK_IO_ERRORS);
     let mut recvs = IoErrorStreak::new("SPTP receive", MAX_CONSECUTIVE_CLOCK_IO_ERRORS);
 
@@ -180,6 +229,10 @@ pub async fn run_sptp_responder_on(
             continue;
         }
 
+        if let Some(t) = &timeline {
+            t.mark(TimingMark::FirstSptpDelayReq);
+        }
+
         // Extract sequence number from Delay_Req bytes 30..32
         let seq = u16::from_be_bytes([buf[30], buf[31]]);
 
@@ -193,10 +246,10 @@ pub async fn run_sptp_responder_on(
         let follow_msg = build_sptp_follow_up(seq, follow_ts);
         send_tolerant(&socket, &follow_msg, addr, &mut sends).await?;
 
-        count += 1;
-        if count <= 3 || count.is_multiple_of(50) {
-            info!("SPTP: req #{count} from {} seq={seq}", addr.ip());
+        if let Some(st) = &stats {
+            st.count_sptp_request();
         }
+        debug!("SPTP: req from {} seq={seq}", addr.ip());
     }
 }
 
@@ -302,6 +355,48 @@ mod tests {
         for i in [4usize, 5, 8, 9, 10, 20, 32, 33, 34, 35] {
             assert_eq!(msg[i], 0x00, "byte[{i}] must be zero-padded");
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn test_run_sptp_responder_timed_marks_first_accepted_delay_req() {
+        use crate::clock::BridgeClock;
+        use crate::timing::{SessionTimeline, TimingMark};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let timeline = Arc::new(SessionTimeline::new());
+        let task = tokio::spawn(run_sptp_responder_timed(
+            socket,
+            Arc::new(BridgeClock::new(0)),
+            Arc::clone(&timeline),
+        ));
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 64];
+
+        // A short datagram is dropped by the length guard: no mark, no reply.
+        client.send_to(&[0x01u8; 20], addr).await.unwrap();
+        let no_reply =
+            tokio::time::timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await;
+        assert!(no_reply.is_err(), "a 20-byte datagram must get no reply");
+        assert!(timeline.get(TimingMark::FirstSptpDelayReq).is_none());
+
+        // A 44-byte datagram with msg_type 0x01 is accepted and answered with a Sync.
+        let mut req = [0u8; 44];
+        req[0] = 0x01;
+        client.send_to(&req, addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .expect("timed out waiting for Sync")
+            .unwrap();
+        assert_eq!(n, 44);
+        assert_eq!(buf[0], 0x00, "first reply must be a Sync");
+        assert!(timeline.get(TimingMark::FirstSptpDelayReq).is_some());
+
+        task.abort();
     }
 
     #[cfg(feature = "tokio")]

@@ -12,8 +12,13 @@
 //!    instance of a device that is not B&O (another vendor's bridge, player or plug on the
 //!    same network) is dropped as `foreign_mdns`.
 //! 2. **Field-scoped rewriting.** Binary identifiers are rewritten only in the fields that
-//!    carry them (Ethernet and ARP addresses, IPv4 header addresses). RTP, SPTP, TCP and
-//!    IGMP payloads are never scanned, so audio bytes stay untouched.
+//!    carry them (Ethernet and ARP addresses, IPv4 header addresses). RTP, SPTP and IGMP
+//!    payloads are never scanned, so audio bytes stay untouched: RTP is recognised by its
+//!    ports (30000, 3195) or, on any other port, by its shape (version 2, X bit, `0xBEDE`
+//!    extension), and only its header and extension words are searched. A selected host's
+//!    own mDNS hostname (the `<host>.local` of its A, AAAA and SRV records, unless it is
+//!    B&O-prefixed) is a friendly name like the `fn=` and `name=` TXT values and is rewritten
+//!    to a placeholder the same way.
 //!
 //! Every rewrite is length-preserving. Hardware addresses and clock identities are mapped
 //! to placeholders in an order-preserving way (the comparison order of two originals equals
@@ -61,6 +66,10 @@ pub struct AnonymizeOptions {
     pub keep_ports: Vec<u16>,
     /// Where to write the private mapping file (original to placeholder).
     pub mapping_path: Option<PathBuf>,
+    /// Where to write the private findings report of the self-audit. It lists every finding
+    /// with its input frame number, protocol and matched bytes, so it holds real identifiers
+    /// and must never be published. It must differ from the input, the output and the mapping.
+    pub findings_report: Option<PathBuf>,
 }
 
 /// Outcome of an anonymization run.
@@ -230,6 +239,8 @@ struct Plan {
     /// An mDNS message that names a service instance of a device that is not B&O. Only an
     /// audit sees a plan with this set; the anonymizer drops such a frame.
     foreign_mdns: bool,
+    /// Host labels (lower case) of the mDNS host records of this frame, see [`DnsWalk::hosts`].
+    host_names: Vec<String>,
 }
 
 fn be16(d: &[u8], o: usize) -> u16 {
@@ -297,6 +308,30 @@ const PTP_PORTS: [u16; 2] = [3319, 3320];
 const MDNS_PORT: u16 = 5353;
 /// UDP ports whose payloads are binary formats and never searched as text: RTP, SPTP, PTP.
 const BINARY_UDP_PORTS: [u16; 4] = [30000, 3195, 3319, 3320];
+/// RTP fixed header length (RFC 3550 section 5.1).
+const RTP_HEADER_LEN: usize = 12;
+/// RFC 5285 one-byte header extension profile, the "BEDE" of Beolink Multiroom RTP.
+const RTP_PROFILE_BEDE: u16 = 0xbede;
+
+/// Length of the header of an RTP datagram with the BEDE extension: the fixed header, the
+/// CSRC list, the extension profile and length words and the extension words. That is the
+/// offset of the audio payload, which is binary and never searched as text.
+///
+/// `None` unless the datagram is RTP version 2 with the X bit set and the profile `0xBEDE`
+/// right after the CSRC list, and the extension fits: a datagram of any other shape is
+/// still searched whole (docs/rtp-bede.md, byte layout).
+fn rtp_bede_header_len(p: &[u8]) -> Option<usize> {
+    if p.len() < RTP_HEADER_LEN || p[0] >> 6 != 2 || p[0] & 0x10 == 0 {
+        return None;
+    }
+    let ext = RTP_HEADER_LEN + 4 * usize::from(p[0] & 0x0f);
+    if p.len() < ext + 4 || be16(p, ext) != RTP_PROFILE_BEDE {
+        return None;
+    }
+    let end = ext + 4 + 4 * usize::from(be16(p, ext + 2));
+    (end <= p.len()).then_some(end)
+}
+
 /// PTP common header length (IEEE 1588-2008 section 13.3).
 const PTP_HEADER_LEN: usize = 34;
 const PTP_TLV_PATH_TRACE: u16 = 0x0008;
@@ -492,9 +527,21 @@ struct DnsWalk {
     reverse: bool,
     /// Every service instance named in a question, a record name or a record target.
     instances: Vec<Instance>,
+    /// Host labels of `<host>.local` names that own an A or AAAA record or are an SRV
+    /// target (lower case).
+    hosts: Vec<String>,
 }
 
 impl DnsWalk {
+    /// Note the host label of a `<host>.local` name.
+    fn note_host(&mut self, labels: &[String]) {
+        if let [host, domain] = labels {
+            if domain == "local" && !host.is_empty() {
+                self.hosts.push(host.clone());
+            }
+        }
+    }
+
     fn note_name(&mut self, labels: &[String]) {
         self.reverse |= is_reverse_dns(labels);
         if let Some(instance) = service_instance(labels) {
@@ -539,12 +586,14 @@ fn walk_dns(msg: &[u8]) -> Result<DnsWalk, Malformed> {
                     return Err(Malformed);
                 }
                 walk.a_data.push(rdata);
+                walk.note_host(&labels);
             }
             28 => {
                 if rdlen != 16 {
                     return Err(Malformed);
                 }
                 walk.aaaa_data.push(rdata);
+                walk.note_host(&labels);
             }
             16 => walk.txt.push(rdata..rdata + rdlen),
             // NS, CNAME, PTR: a name. SRV: priority, weight, port, then a name.
@@ -555,6 +604,9 @@ fn walk_dns(msg: &[u8]) -> Result<DnsWalk, Malformed> {
                 }
                 let (target, _) = dns_read_labels(msg, rdata + skip)?;
                 walk.note_name(&target);
+                if rtype == 33 {
+                    walk.note_host(&target);
+                }
             }
             _ => {}
         }
@@ -570,6 +622,8 @@ struct MdnsPlan {
     txt: Vec<Range<usize>>,
     /// The message names a service instance that does not belong to a B&O device.
     foreign: bool,
+    /// Host labels (lower case) of the message's own host records, see [`DnsWalk::hosts`].
+    hosts: Vec<String>,
 }
 
 // ── Checksums ─────────────────────────────────────────────────────────────────
@@ -844,6 +898,7 @@ impl Anonymizer {
             text: None,
             transport: None,
             foreign_mdns: false,
+            host_names: Vec::new(),
         })
     }
 
@@ -950,6 +1005,7 @@ impl Anonymizer {
         // IGMP payloads are never scanned.
         let mut text: Option<TextPlan> = None;
         let mut foreign_mdns = false;
+        let mut host_names = Vec::new();
         if let (IP_PROTO_UDP, Some((s, d)), Some(t)) = (proto, ports, &transport) {
             let base = t.payload.start;
             let payload = &data[t.payload.clone()];
@@ -964,10 +1020,15 @@ impl Anonymizer {
                 let mdns = self.plan_mdns(payload, base, &mut edits)?;
                 txt = mdns.txt;
                 foreign_mdns = mdns.foreign;
+                host_names = mdns.hosts;
             }
             if self.udp_is_text(s, d) && !payload.is_empty() {
+                // RTP audio on any port is binary after its header and extension words.
+                let audio_from = (s != MDNS_PORT && d != MDNS_PORT)
+                    .then(|| rtp_bede_header_len(payload))
+                    .flatten();
                 text = Some(TextPlan {
-                    range: t.payload.clone(),
+                    range: t.payload.start..audio_from.map_or(t.payload.end, |n| base + n),
                     txt,
                 });
             }
@@ -990,6 +1051,7 @@ impl Anonymizer {
             text,
             transport,
             foreign_mdns,
+            host_names,
         })
     }
 
@@ -1020,6 +1082,7 @@ impl Anonymizer {
         Ok(MdnsPlan {
             txt: walk.txt,
             foreign,
+            hosts: walk.hosts,
         })
     }
 
@@ -1105,7 +1168,34 @@ impl Anonymizer {
         if let Some(t) = &plan.text {
             self.learn_text(&data[t.range.clone()], &t.txt);
         }
+        for host in &plan.host_names {
+            self.learn_host_name(host);
+        }
         Ok(())
+    }
+
+    /// Learn the host label of a `<host>.local` name that a kept frame of a selected host
+    /// publishes: the machine's own hostname, which names the machine as much as a friendly
+    /// name does. B&O-prefixed labels (a speaker's own host name, whose serial is a text
+    /// identifier already) and UUID labels (tokens) are not names, and neither is a label
+    /// that is already a placeholder.
+    fn learn_host_name(&mut self, label: &str) {
+        let bytes = label.as_bytes();
+        if is_bo_prefixed(label)
+            || uuid_key(label).is_some()
+            || label.starts_with('_')
+            || name_is_placeholder(&bytes_with_capital(bytes))
+        {
+            return;
+        }
+        let seen = &mut self.seen.text;
+        if bytes.len() >= 4 {
+            seen.names
+                .entry(bytes.to_ascii_lowercase())
+                .or_insert_with(|| bytes.to_vec());
+        } else {
+            seen.short_names.insert(bytes.to_ascii_lowercase());
+        }
     }
 
     /// Pass B for text: learn every text identifier of a payload.
@@ -1150,6 +1240,8 @@ impl Anonymizer {
                 Kind::Timestamp => {
                     seen.timestamps.insert(as_string(bytes));
                 }
+                // A placeholder from an earlier run stays as it is.
+                Kind::Name if name_is_placeholder(bytes) => {}
                 Kind::Name if bytes.len() >= 4 => {
                     seen.names
                         .entry(bytes.to_ascii_lowercase())
@@ -1505,6 +1597,15 @@ impl Anonymizer {
                     }
                 }
                 Kind::Timestamp => push(hit.start, hit.end, timestamp_placeholder(b)),
+                // A name found by its structure (a TXT `fn=`, `pn=` or `name=` value, an XMPP
+                // `name=` attribute, a `friendlyName` element) is replaced at its own range.
+                // The word sweep below cannot be the only way: the byte after a TXT value is
+                // the length byte of the next string, which can be a letter or a digit.
+                Kind::Name => {
+                    if let Some(ph) = self.tables.text.names.get(&b.to_ascii_lowercase()) {
+                        push(hit.start, hit.end, ph.clone());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1779,6 +1880,13 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
     let mut f = opts
         .open(path)
         .with_context(|| format!("Failed to create {:?}", path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `mode` above applies only to a file this call creates; tighten an existing one too.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to restrict {:?} to its owner", path))?;
+    }
     f.write_all(text.as_bytes())
         .with_context(|| format!("Failed to write {:?}", path))
 }
@@ -1820,12 +1928,27 @@ fn for_each_packet(path: &Path, mut f: impl FnMut(&Packet<'_>) -> Result<()>) ->
     }
 }
 
+/// The path with symlinks and `..` resolved. A file that does not exist yet (the output is
+/// created only after the input was analysed) is resolved through its parent directory, so
+/// `out.pcap` and `./sub/../out.pcap` compare equal before either exists.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return Some(resolved);
+    }
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    Some(std::fs::canonicalize(parent).ok()?.join(name))
+}
+
 fn same_file(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
+    match (resolve_path(a), resolve_path(b)) {
+        (Some(x), Some(y)) => x == y,
         _ => false,
     }
 }
@@ -1842,6 +1965,17 @@ pub fn anonymize_file(
     validate_options(opts)?;
     if same_file(input, output) {
         bail!("OUTPUT must differ from INPUT ({:?})", input);
+    }
+    if let Some(report) = &opts.findings_report {
+        let mut others = vec![(input, "INPUT"), (output, "OUTPUT")];
+        if let Some(mapping) = &opts.mapping_path {
+            others.push((mapping.as_path(), "--mapping"));
+        }
+        for (other, what) in others {
+            if same_file(report, other) {
+                bail!("--findings-report must differ from {what} ({:?})", report);
+            }
+        }
     }
     let mut an = Anonymizer::new(opts);
 
@@ -1881,6 +2015,8 @@ pub fn anonymize_file(
         .savefile(output)
         .map_err(|e| anyhow::anyhow!("Failed to create {:?}: {}", output, e))?;
     let mut report = AnonymizeReport::default();
+    // Input frame number (1-based) of every output frame, in output order.
+    let mut input_frame_of: Vec<u64> = Vec::new();
     for_each_packet(input, |p| {
         report.frames_in += 1;
         match an.rewrite(p.data, p.header.caplen, p.header.len) {
@@ -1891,6 +2027,7 @@ pub fn anonymize_file(
                     data: &bytes,
                 });
                 report.frames_out += 1;
+                input_frame_of.push(report.frames_in);
             }
             Err(reason) => {
                 *report
@@ -1911,13 +2048,36 @@ pub fn anonymize_file(
     let findings = audit_file(output, Some(&mapping))?;
     if !findings.is_empty() {
         let _ = std::fs::remove_file(output);
+    }
+    // A failed report write must not hide the self-audit failure below: keep the error,
+    // report it with the findings, and fail on it only when the audit was clean.
+    let report_error = match &opts.findings_report {
+        Some(path) => {
+            let text = render_findings_report(input, &report, &findings, &input_frame_of);
+            write_private(path, &text).err()
+        }
+        None => None,
+    };
+    if !findings.is_empty() {
+        let hint = match (&opts.findings_report, &report_error) {
+            (Some(p), None) => {
+                format!(" The private findings report is at {p:?}; never publish it.")
+            }
+            (Some(p), Some(e)) => {
+                format!(" The findings report {p:?} could not be written: {e:#}.")
+            }
+            (None, _) => String::new(),
+        };
         bail!(
             "self-audit failed with {} finding(s); the output {:?} was deleted. Findings:\n{}\n\
-             Check the capture for traffic this tool does not handle.",
+             Check the capture for traffic this tool does not handle.{hint}",
             findings.len(),
             output,
             describe_findings(&findings)
         );
+    }
+    if let Some(e) = report_error {
+        return Err(e);
     }
     if let Some(path) = &opts.mapping_path {
         write_private(path, &serde_json::to_string_pretty(&mapping)?)?;
@@ -1941,6 +2101,30 @@ pub struct Finding {
     pub offset: usize,
     /// For `straddling`: the TCP stream, as a 4-tuple of placeholder addresses.
     pub stream: Option<String>,
+    /// The transport of the frame: `arp`, `ip` or `<udp|tcp> <sport>-><dport>`, plus `mdns`,
+    /// `xmpp` or `rtp` when classified. Ports only, never an identifier.
+    pub proto: String,
+    /// The bytes that matched. Only the private findings report prints them.
+    pub matched: Matched,
+}
+
+/// The bytes a finding matched. A finding is printed and formatted into error messages, and
+/// those must never show a value, so `Debug` prints only the length; [`Matched::bytes`] is
+/// the one way to read the value.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Matched(Vec<u8>);
+
+impl Matched {
+    /// The matched bytes. Real identifiers: only for the private findings report.
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Matched {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
 }
 
 impl fmt::Display for Finding {
@@ -2023,6 +2207,16 @@ fn classify_hit(hit: &Hit, bytes: &[u8]) -> Option<&'static str> {
         }
         Kind::Name => (bytes.len() >= 4 && !name_is_placeholder(bytes)).then_some("name"),
     }
+}
+
+/// A lower-cased label with its first letter capitalised, the form of a name placeholder
+/// (`Spk`) as `name_is_placeholder` reads it: DNS labels are kept in lower case.
+fn bytes_with_capital(label: &[u8]) -> Vec<u8> {
+    let mut v = label.to_vec();
+    if let Some(first) = v.first_mut() {
+        *first = first.to_ascii_uppercase();
+    }
+    v
 }
 
 /// `Spk`, one letter, then `x` padding.
@@ -2206,6 +2400,34 @@ fn stream_label(key: &StreamKey, hosts: &mut Vec<[u8; 4]>) -> String {
     format!("{src}:{} -> {dst}:{}", key.1, key.3)
 }
 
+/// The transport of a frame as the findings report prints it: `<udp|tcp> <sport>-><dport>`,
+/// plus `mdns`, `xmpp` or `rtp` when the ports or, for RTP, the payload say so.
+fn transport_label(tcp: bool, sport: u16, dport: u16, payload: &[u8]) -> String {
+    let ports = |p: u16| sport == p || dport == p;
+    let class = if ports(MDNS_PORT) && !tcp {
+        " mdns"
+    } else if tcp && ports(5222) {
+        " xmpp"
+    } else if !tcp && (ports(30_000) || rtp_bede_header_len(payload).is_some()) {
+        " rtp"
+    } else {
+        ""
+    };
+    format!(
+        "{} {sport}->{dport}{class}",
+        if tcp { "tcp" } else { "udp" }
+    )
+}
+
+/// The label of a planned frame: its transport, or `arp` or `ip` for a frame without one.
+fn proto_label(plan: &Plan, data: &[u8]) -> String {
+    match &plan.transport {
+        Some(t) => transport_label(t.tcp, t.sport, t.dport, &data[t.payload.clone()]),
+        None if plan.ip.is_none() => "arp".to_string(),
+        None => "ip".to_string(),
+    }
+}
+
 /// Streaming auditor: feed frames in capture order, then collect the findings.
 struct Auditor {
     an: Anonymizer,
@@ -2213,6 +2435,8 @@ struct Auditor {
     frame_no: u64,
     findings: Vec<Finding>,
     streams: BTreeMap<StreamKey, Vec<Seg>>,
+    /// Transport label of the frame being checked (see [`Finding::proto`]).
+    proto: String,
 }
 
 impl Auditor {
@@ -2223,15 +2447,18 @@ impl Auditor {
             frame_no: 0,
             findings: Vec::new(),
             streams: BTreeMap::new(),
+            proto: String::new(),
         }
     }
 
-    fn flag(&mut self, class: &'static str, offset: usize) {
+    fn flag(&mut self, class: &'static str, offset: usize, matched: &[u8]) {
         self.findings.push(Finding {
             frame: self.frame_no,
             class,
             offset,
             stream: None,
+            proto: self.proto.clone(),
+            matched: Matched(matched.to_vec()),
         });
     }
 
@@ -2256,20 +2483,20 @@ impl Auditor {
     }
 
     fn check_field(&mut self, data: &[u8], field: Field) {
-        let (class, offset) = match field {
+        let (class, offset, len) = match field {
             Field::Mac(o) => {
                 let m: [u8; 6] = arr(data, o);
                 if mac_is_leftover(m) {
-                    ("mac", o)
+                    ("mac", o, 6)
                 } else if self.ctx.bin.macs.contains(&m) {
-                    ("mapped_original", o)
+                    ("mapped_original", o, 6)
                 } else {
                     return;
                 }
             }
             Field::Ipv4(o) => {
                 if self.ctx.bin.v4.contains(&arr(data, o)) {
-                    ("mapped_original", o)
+                    ("mapped_original", o, 4)
                 } else {
                     return;
                 }
@@ -2277,9 +2504,9 @@ impl Auditor {
             Field::ClockId(o) => {
                 let id: [u8; 8] = arr(data, o);
                 if clock_is_leftover(id) {
-                    ("eui64", o)
+                    ("eui64", o, 8)
                 } else if self.ctx.bin.euis.contains(&id) {
-                    ("mapped_original", o)
+                    ("mapped_original", o, 8)
                 } else {
                     return;
                 }
@@ -2287,15 +2514,15 @@ impl Auditor {
             Field::V6(o) => {
                 let a: [u8; 16] = arr(data, o);
                 if v6_is_leftover(a) {
-                    ("ipv6", o)
+                    ("ipv6", o, 16)
                 } else if self.ctx.bin.v6.contains(&a) {
-                    ("mapped_original", o)
+                    ("mapped_original", o, 16)
                 } else {
                     return;
                 }
             }
         };
-        self.flag(class, offset);
+        self.flag(class, offset, &data[offset..offset + len]);
     }
 
     fn push(&mut self, data: &[u8], caplen: u32, len: u32) {
@@ -2303,17 +2530,19 @@ impl Auditor {
         let Ok(plan) = self.an.plan_frame(data, caplen, len) else {
             return;
         };
+        self.proto = proto_label(&plan, data);
         for edit in &plan.edits {
             self.check_field(data, *edit);
         }
         if plan.foreign_mdns {
             let at = plan.transport.as_ref().map_or(0, |t| t.payload.start);
-            self.flag("foreign_mdns", at);
+            self.flag("foreign_mdns", at, &[]);
         }
         if let Some(t) = &plan.text {
-            let found = self.text_findings(&data[t.range.clone()], &t.txt);
+            let payload = &data[t.range.clone()];
+            let found = self.text_findings(payload, &t.txt);
             for (range, class) in found {
-                self.flag(class, t.range.start + range.start);
+                self.flag(class, t.range.start + range.start, &payload[range]);
             }
         }
         if let Some(t) = plan.transport.filter(|t| t.tcp && !t.payload.is_empty()) {
@@ -2363,6 +2592,8 @@ impl Auditor {
                         + span.trim
                         + range.start.saturating_sub(span.stream_start),
                     stream: Some(label.clone()),
+                    proto: transport_label(true, key.1, key.3, &[]),
+                    matched: Matched(bytes[range].to_vec()),
                 });
             }
         }
@@ -2391,6 +2622,58 @@ pub fn audit_file(path: &Path, mapping: Option<&Mapping>) -> Result<Vec<Finding>
         Ok(())
     })?;
     Ok(auditor.finish())
+}
+
+/// Bytes as printable ASCII with `\xNN` escapes for everything else (and for `\` and `"`).
+fn escape_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            b'\\' | b'"' => format!("\\x{b:02x}"),
+            0x20..=0x7e => char::from(b).to_string(),
+            _ => format!("\\x{b:02x}"),
+        })
+        .collect()
+}
+
+/// The private findings report: one header, then one line per finding with the input frame
+/// number, the output frame number, the transport, the class, the offset and the matched
+/// bytes as hex and as escaped text. It holds real identifiers.
+fn render_findings_report(
+    input: &Path,
+    report: &AnonymizeReport,
+    findings: &[Finding],
+    input_frame_of: &[u64],
+) -> String {
+    let name = input
+        .file_name()
+        .map_or_else(|| "?".to_string(), |n| n.to_string_lossy().into_owned());
+    let mut text = format!(
+        "# beo-pcap anonymize findings report (PRIVATE: real identifiers, never publish)\n\
+         input: {name}\nframes_in: {}\nframes_out: {}\nfindings: {}\n",
+        report.frames_in,
+        report.frames_out,
+        findings.len()
+    );
+    for f in findings {
+        let in_frame = usize::try_from(f.frame)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| input_frame_of.get(i))
+            .map_or_else(|| "?".to_string(), u64::to_string);
+        let bytes = f.matched.bytes();
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        text.push_str(&format!(
+            "in_frame={in_frame} out_frame={} proto={} class={} offset={} len={} hex={hex} text=\"{}\"\n",
+            f.frame,
+            f.proto,
+            f.class,
+            f.offset,
+            bytes.len(),
+            escape_bytes(bytes)
+        ));
+    }
+    text
 }
 
 fn describe_findings(findings: &[Finding]) -> String {
@@ -2696,7 +2979,8 @@ mod tests {
 
     #[test]
     fn mdns_a_record_data_becomes_the_ipv4_placeholder() {
-        let host = dns_name(&["speaker", "local"]);
+        // A B&O-prefixed host name is a speaker's own record, not a publisher identity.
+        let host = dns_name(&["Beosound-Lab", "local"]);
         let msg = dns_msg(
             &[],
             &[
@@ -2729,7 +3013,8 @@ mod tests {
 
     #[test]
     fn mdns_aaaa_record_data_becomes_documentation_prefix_plus_placeholder_interface_id() {
-        let host = dns_name(&["speaker", "local"]);
+        // A B&O-prefixed host name is a speaker's own record, not a publisher identity.
+        let host = dns_name(&["Beosound-Lab", "local"]);
         let global_prefix = [0x2a, 0x02, 0x0a, 0x0b, 0x0c, 0x0d, 0x00, 0x01];
         let iid = modified_eui64(MAC_A);
         let mut global = global_prefix.to_vec();
@@ -2778,7 +3063,8 @@ mod tests {
 
     #[test]
     fn unwalkable_mdns_is_dropped_as_unparsed_and_never_panics() {
-        let host = dns_name(&["speaker", "local"]);
+        // A B&O-prefixed host name is a speaker's own record, not a publisher identity.
+        let host = dns_name(&["Beosound-Lab", "local"]);
         let good = dns_msg(
             &[],
             &[dns_rr(&host, 1, &IP_A), dns_rr(&host, 28, &[0u8; 16])],
@@ -2835,7 +3121,8 @@ mod tests {
 
     #[test]
     fn mapping_records_clock_identity_a_and_aaaa_pairs() {
-        let host = dns_name(&["speaker", "local"]);
+        // A B&O-prefixed host name is a speaker's own record, not a publisher identity.
+        let host = dns_name(&["Beosound-Lab", "local"]);
         let mut global = vec![0x2a, 0x02, 0x0a, 0x0b, 0x0c, 0x0d, 0x00, 0x01];
         global.extend_from_slice(&modified_eui64(MAC_A));
         let msg = dns_msg(&[], &[dns_rr(&host, 1, &IP_X), dns_rr(&host, 28, &global)]);
@@ -2976,7 +3263,8 @@ mod tests {
         );
         // AAAA data: leftover global prefix, MAC-derived interface ID in the documentation
         // prefix, and clean placeholders.
-        let host = dns_name(&["speaker", "local"]);
+        // A B&O-prefixed host name is a speaker's own record, not a publisher identity.
+        let host = dns_name(&["Beosound-Lab", "local"]);
         let mut doc_prefix = vec![0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1];
         let mut global = vec![0x2a, 0x02, 0x0a, 0x0b, 0x0c, 0x0d, 0, 1];
         let mut link_ok = LINK_LOCAL_PREFIX.to_vec();

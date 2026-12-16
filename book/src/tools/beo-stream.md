@@ -28,7 +28,7 @@ sudo dnf install avahi-tools
 
 Only Linux with avahi has been tested with a speaker. On macOS and Windows `beo-stream` would use the mdns-sd fallback; no run on either platform is documented, so whether it works there is an open question.
 
-At start-up (Step 2) `beo-stream` first terminates this user's leftover `avahi-publish-service` processes from earlier runs that ended without cleanup. The sweep is scoped: same user only, and only the publishers whose instance names are exactly those the library uses (a `_beocore._tcp` instance starting with `9999.0000001.`, or the `_bangolufsen._tcp` instance `beo-stream-<digits>`). Publishers started by beo-mozart 0.2.1 or later carry the environment variable `BEO_MOZART_AVAHI_OWNER` with the process id of the program that started them; such a publisher is terminated only when its parent is no longer that program, so the publishers of a running program that uses the library (another `beo-stream`, or an application built on the library) are never touched. Publishers without the variable (from `beo-stream` before 0.2.1) are terminated unless their parent is a running `beo-stream`. It logs how many processes it terminated. After spawning the two publishers `beo-stream` waits 300 ms and checks that both are still alive; if one died right away (for example because `avahi-daemon` is not running) the failure is logged and advertising falls back to the in-process mdns-sd library instead of silently advertising nothing. On exit the publishers receive SIGTERM so they withdraw their entries, and are killed and reaped if they do not stop within 500 ms. On Linux the publishers run in their own process group, so a Ctrl+C in the terminal reaches only `beo-stream`, which withdraws them after the XMPP Disconnect; and they get SIGTERM from the kernel when `beo-stream` ends without cleanup (`PR_SET_PDEATHSIG`).
+At start-up (Step 2) `beo-stream` first terminates this user's leftover `avahi-publish-service` processes from earlier runs that ended without cleanup. The sweep is scoped: same user only, and only the publishers whose instance names are exactly those the library uses (a `_beocore._tcp` instance starting with `9999.0000001.`, or the `_bangolufsen._tcp` instance `beo-stream-<digits>`), plus the two shapes that only a test-only `BEO_DEBUG_MDNS_VARIANT` run publishes (`beo-stream-<digits>` as a `_beocore._tcp` instance and `beo-stream-mdns` as a `_bangolufsen._tcp` instance). Publishers started by beo-mozart 0.2.1 or later carry the environment variable `BEO_MOZART_AVAHI_OWNER` with the process id of the program that started them; such a publisher is terminated only when its parent is no longer that program, so the publishers of a running program that uses the library (another `beo-stream`, or an application built on the library) are never touched. Publishers without the variable (from `beo-stream` before 0.2.1) are terminated unless their parent is a running `beo-stream`. It logs how many processes it terminated. After spawning the two publishers `beo-stream` waits 300 ms and checks that both are still alive; if one died right away (for example because `avahi-daemon` is not running) the failure is logged and advertising falls back to the in-process mdns-sd library instead of silently advertising nothing. On exit the publishers receive SIGTERM so they withdraw their entries, and are killed and reaped if they do not stop within 500 ms. On Linux the publishers run in their own process group, so a Ctrl+C in the terminal reaches only `beo-stream`, which withdraws them after the XMPP Disconnect; and they get SIGTERM from the kernel when `beo-stream` ends without cleanup (`PR_SET_PDEATHSIG`).
 
 ## How It Works: The 8-Step Protocol
 
@@ -51,12 +51,18 @@ network standby already sent PTP, both before and after the mDNS advertisement (
 [Session Flow](../protocols/session-flow.md), "SPTP Responder"). The Emerge alone, other
 models and other firmware are untested.
 
-Setup contains fixed waits: 1 s after the mDNS advertisement (Step 2), 2 s
-after the PTP master starts (Step 4) and 5 s for the speaker to discover the
-advertisement and connect (Step 6), plus up to 5 s of grandmaster observation
-in Step 3. In four runs against an Emerge (2026-11-30, firmware 6.5.0.26) the first RTP packet
-went out 8.1, 8.4, 9.5 and 13.0 s after the mDNS step. The audio follows the silence preroll
-(2 s by default).
+Setup contains two waits that end on an event: up to 5 s of grandmaster
+observation in Step 3, and in Step 6 the wait before the outbound XMPP
+connection, which ends when the speaker's handshake on its inbound connection
+is done (at most 5 s). In 0.2.1 and earlier setup also slept 1 s after the mDNS
+advertisement (Step 2) and 2 s after the PTP master started (Step 4), and the
+Step 6 wait was a fixed 5 s; with those waits the first RTP packet went out
+8.1, 8.4, 9.5 and 13.0 s after the mDNS step in four runs against an Emerge
+(2026-11-30, firmware 6.5.0.26). The live runs behind the change are in
+[Session Flow, section 18](../protocols/session-flow.md#shorter-start-2026-12-14-and-2026-12-15);
+`beo-stream` itself ran once per speaker with the three changes together
+(2026-12-15, see [Session-Start Timing](#session-start-timing---timing)). The
+audio follows the silence preroll (3 s by default).
 
 ## Subcommands
 
@@ -115,26 +121,42 @@ of audio. The cause of the glitch is not established; candidates are the clocks 
 (PTP/SPTP) and the speaker's WiFi link waking from power save.
 
 ```sh
-# Default: 2000 ms of silence preroll (on)
+# Default: 3000 ms of silence preroll (on)
 beo-stream tone --ip 192.168.1.10
 
 # Tune or disable
-beo-stream tone --ip 192.168.1.10 --preroll-ms 1000
+beo-stream tone --ip 192.168.1.10 --preroll-ms 2000  # the documented minimum, see below
 beo-stream tone --ip 192.168.1.10 --preroll-ms 0     # off (previous behaviour)
 ```
 
-**Default `2000` ms (on).** The preroll is a measure of this tool, not a copy of the
+**Default `3000` ms (on)**, the same value as the library's `SessionConfig::preroll_secs`
+(3.0 s). Up to version 0.2.1 the default of `beo-stream` was `2000`; pass `--preroll-ms 2000`
+to keep it. The preroll is a measure of this tool, not a copy of the
 reference leader: the first 3,460 RTP payloads of `captures/session-lifecycle.pcap`
 are all different, so the capture shows the leader sending audio frames, not repeated
 silence frames, from its first packet (see [SPTP Clock](../protocols/sptp-clock.md),
 "Convergence Behavior").
+
+**Documented minimum: `2000` ms (live test, 2026-12-15).** On one Beosound Emerge 2738 and
+one Beosound Level 6476 (firmware 6.5.0.26, each on and idle before a run, a 4000 Hz tone
+recorded with a microphone) the smallest preroll at which every run started cleanly was
+2000 ms on the Emerge and 1500 ms on the Level, 8 clean runs of 8 each; at 1000 ms each
+speaker had 1 unclean run of 3, and the Emerge had 1 of 8 at 1500 ms. The default is the
+next value above the larger of the two in the list of values that was used. Three things
+limit this. The runs went through the library's `Session` (the `session` example), which
+runs the same session steps; `beo-stream` itself was not stepped down. A run counted as clean when
+the recorded level had no drop from 5 s to 15 s after the tone became audible, the RTP that
+was sent had no gap and the run completed; a level drop in the first 5 s of the tone does
+not count under this rule, and the rule was chosen as the one that counts after the runs
+had been made. And it is one unit per model, one firmware, one room. The runs, the rule in
+full and the limits are in [SPTP Clock](../protocols/sptp-clock.md#convergence-behavior).
 
 **Verified on hardware (2026-11-30, Beosound Level, A/B runs with and without preroll; onset judged by a microphone envelope detector and by ear).**
 With the target speaker just out of an idle gap, the first stream otherwise
 stutters for ~1–1.5 s at the start (about six ~30 ms micro-dropouts). In a 2×2 test
 (two idle-gap trials with and two without the preroll, 3 s preroll), the trials
 with the preroll started cleanly and both trials without it stuttered, as judged by a
-microphone envelope detector and by ear. The default of 2 s was then checked once
+microphone envelope detector and by ear. A 2 s preroll, the default then, was checked once
 after an idle gap and was clean. The sample is small.
 
 This addresses the **onset** stutter. The preroll was not tested against the occasional
@@ -166,7 +188,19 @@ the B&O speaker plays later than the other players. The speaker plays at stamp +
 has L - `|N|` instead of L to arrive. L is not on the wire and was not measured; in the reference
 capture packets reached the capture up to about 251 ms after their stamp. A negative lead larger in
 magnitude than L makes packets arrive after their play time. The expected result is dropouts or
-silence; this is **untested**.
+silence; that case is **untested**.
+
+Leads of -250 and -500 ms were measured on one Beosound Level 6476 (live test, 2026-12-15, firmware
+6.5.0.26), through the library's `Session` (the `session` example), not through `beo-stream`; both
+use the same sender code. In a prepared session started 30 s after it was set up, with a 500 ms
+preroll and a 4000 Hz tone recorded by a microphone (3 runs per value, 1 control run with lead 0),
+-250 moved the audible start 261.5 ms earlier and -500 moved it 505.1 ms earlier (medians against
+the control), and the recorded tone had no level drop in any of the six runs apart from the test
+tone's own marker gaps. The time from the send of a frame to its sound at the microphone was
+954.5 ms at lead 0, 698.3 ms at -250 and 445.0 ms at -500. On a Beosound Emerge 2738 one run at
+-250 started about 268 ms earlier than two control runs, but its recording was too weak to judge
+whether the start was clean. Not measured: a lead beyond -500, a negative lead on a start right
+after the session is set up, and any group alignment with other players.
 
 **Defaults and limits.** `0` (off) is the default and is identical to the behaviour without the
 flag. The accepted range is -1000 to 1000 ms. Both bounds are sanity limits, not measured ones.
@@ -247,17 +281,91 @@ because it includes each packet's network delay.
   limits, not measured ones. Development notes say that an SPTP clock epoch far from the speaker's
   gives no audible output, and no dated test of that is retained (see Open Questions in
   [Session Flow](../protocols/session-flow.md)); whether a large *lead* does the same is untested.
-- **A negative lead.** No negative lead has been sent to a speaker. Whether it moves audible
-  playout earlier by `|N|`, and from which magnitude dropouts start (expected once `|N|` exceeds
-  L), is untested, and so is group alignment with squeezelite or other players.
+- **A negative lead beyond what was measured.** -250 and -500 ms moved the audible start earlier
+  by their magnitude on one Level (2026-12-15, see above). From which magnitude dropouts start
+  (expected once `|N|` exceeds L) is untested, and so are a clean start with a negative lead on
+  an Emerge, a negative lead through `beo-stream` itself, and group alignment with squeezelite or
+  other players.
 - Behaviour with other speakers in a multiroom group. A lead adds latency, and group alignment with
   it has not been tested.
-- Behaviour on a Beosound Level as the receiver. The lead was exercised only against an Emerge
-  (2026-11-30). Level sessions established on 2026-12-01 without a lead; no run with a lead
-  against a Level is recorded.
+- A positive lead on a Beosound Level. `beo-stream` with a positive lead was exercised only
+  against an Emerge (2026-11-30). The Level runs of 2026-12-15 used negative leads through the
+  library's `Session`.
 
 If you try it, start small (for example 50–200 ms) and tune by ear. For a negative lead, start
 close to 0 and listen for dropouts.
+
+## Session-Start Timing (`--timing`)
+
+`--timing` prints, at the end of every run, where the time of the session start went. `--timing-json <PATH>` writes the same data as one machine-readable record per run (add `--timing` to get the table as well). Without either flag no timeline is created, no extra request is sent and the run is unchanged. Both flags work with every subcommand and can be given before or after it.
+
+```sh
+beo-stream --timing tone --ip 192.168.1.10
+beo-stream --timing --timing-json runs/run-01.json tone --ip 192.168.1.10
+```
+
+**Milestones and steps.** The table has a "Milestones" block, one row per milestone reached with its offset from the start of the session and the time since the previous milestone, and a "Steps" block with the duration between two milestones. The start is the moment `beo-stream` has the speaker's IP address and begins Step 1; resolving `--name` is not included. The milestones come from the library (`beo_mozart::timing`, see [Using the beo-mozart library](../library.md)): the library's XMPP, PTP and SPTP code sets `xmpp_listener_ready`, `speaker_inbound_connected`, `speaker_handshake_done` (the library has answered the speaker's own negotiation-request on an inbound connection addressed to our JID), `xmpp_outbound_delay_done`, `connect_request_sent`, `session_request_received`, `first_target_delay_req` (the first PTP Delay_Req from the target speaker reached our PTP master) and `first_sptp_delay_req`. `beo-stream` itself sets `speaker_jid_resolved`, `mdns_advertised`, `mdns_settle_done`, `grandmaster_observed`, `bmca_sleep_done`, `sptp_responder_started`, `first_rtp_packet` (the sender asks for its first frame), `preroll_end` (the first frame that comes from the audio source instead of the silence preroll) and `rest_playback_started`. The steps overlap: the speaker connects to the XMPP listener while the outbound wait is running, so the step durations do not add up to the total.
+
+**Waits in this tool's start path** (code-derived from `beo_stream.rs` and the library's XMPP and PTP modules; these are the constants, not measurements). Each is its own row in the table. A wait of a fixed length is printed as `(fixed N s)`, a wait that ends on an event as `(timeout N s)` with its cap, and a wait that does not run has no suffix:
+
+| Row | Wait | Printed as |
+|-----|------|------------|
+| mDNS settle sleep | none; `beo-stream` 0.2.1 and earlier slept 1 s here after the advertisement (Step 2) | `mDNS settle sleep` |
+| grandmaster observation | up to 5 s; ends earlier when a grandmaster's Sync arrives (Step 3) | `grandmaster observation (timeout 5.00 s)` |
+| BMCA wait | none; a fixed 2 s after the PTP master started (Step 4) in 0.2.1 and earlier | `BMCA wait` |
+| XMPP outbound wait | ends when the speaker's handshake on an inbound connection is done (`speaker_handshake_done`), at most 5 s; a fixed 5 s in 0.2.1 and earlier (Step 6) | `XMPP outbound wait (timeout 5.00 s)` |
+| preroll | the configured `--preroll-ms` (default 3000) of silence before audio | `preroll (fixed 3.00 s)` |
+
+A run in which the outbound wait reached its cap shows a duration of about 5 s in that row and no `speaker_handshake_done` milestone before `xmpp_outbound_delay_done`. Two rows describe the events the waits were tested against: `speaker handshake (inbound connection to its negotiation-request answered)`, from `speaker_inbound_connected` to `speaker_handshake_done`, and `target speaker follows our clock (first Delay_Req)`, from `grandmaster_observed` to `first_target_delay_req`. Nothing waits for the second by default; in the live runs of 2026-12-15 (through the library's `Session`) it came 1.0 to 3.1 s (Emerge) and 4.0 to 16.0 s (Level) after the grandmaster observation in the 32 runs with the defaults.
+
+**Why the settle sleep and the 2 s wait are gone.** The library's `Session` never had the settle sleep. On 2026-12-15 one `beo-stream` run per speaker without it (Beosound Emerge 2738 and Beosound Level 6476, firmware 6.5.0.26, with the 2 s wait still in place) reached the session-request 2.67 s and 4.05 s after the start and completed with no gap in the RTP sent. The outbound wait and the wait after the PTP master were compared in A/B runs through the library's `Session`, which uses the same code as `beo-stream` for both ([Session Flow, section 18](../protocols/session-flow.md#shorter-start-2026-12-14-and-2026-12-15)). With its current defaults (all three changes together) `beo-stream` ran once per speaker later the same day (`pipe`, 15 s of silence, speaker volume 3, each speaker woken from network standby about 30 s before): both runs reached the session-request and ran to the end of the input, the first RTP packet went out 1.11 s (Emerge) and 1.25 s (Level) after the start, with the REST lookup of the JID (0.03 s) included, and the largest gap in the RTP sent was 11.5 ms. Through the `Session` example, which has no REST lookup, the first RTP packet went out 0.95 to 1.37 s after the start in 16 runs. One run per speaker says nothing about how often such a start fails, and nobody listened to these two runs.
+
+**Test-only switches.** Two environment variables change the start for test runs. Neither has a command-line flag, and an empty or unknown value is an error that lists the accepted values.
+
+- `BEO_DEBUG_WAIT_VARIANT=<key>=<value>[,<key>=<value>...]` selects the waits of one run. Keys: `outbound` with `event` (the default), `immediate` (no wait; in 8 of 8 live runs on 2026-12-14 the speaker then sent no session-request) or `fixed` (sleep 5 s, the behaviour of 0.2.1); `bmca` with `zero` (the default, no wait), `event` (until the target speaker's first PTP Delay_Req, at most 2 s) or `fixed` (sleep 2 s, the old behaviour); and, in `beo-stream` only, `settle` with `none` (the default) or `fixed` (the 1 s sleep). A key that is left out keeps its default, and a repeated key is an error. `BEO_DEBUG_WAIT_VARIANT=outbound=fixed,bmca=fixed,settle=fixed` is the start as it was before. When the variable is set, `beo-stream` prints `wait variant (test-only): <name>` on stderr before any network step. The table header (`waits ...`) and the record field `wait_variant` carry the effective name in the form `outbound=<v>,bmca=<v>,settle=<v>` in every run, also when the variable is unset.
+- `BEO_DEBUG_MDNS_VARIANT=<name>` advertises one of six mDNS variants instead of the normal advertisement (`control`, `beocore-instance-name`, `beocore-no-jid`, `beocore-jid-mismatch`, `bangolufsen-instance-mdns`, `bangolufsen-jid`), always through the avahi backend with no fallback. It exists for the test of which advertised fields a speaker reads ([mDNS services](../protocols/mdns-services.md#which-advertised-fields-a-speaker-reads)). `beo-stream` prints `mDNS variant (test-only): <name>` on stderr, and the record carries the name as `mdns_variant`.
+
+**What the numbers describe.** They describe the start path of `beo-stream`, not the one of `Session` or of any other program. Both default to a 3000 ms preroll (`--preroll-ms`, `SessionConfig::preroll_secs` 3.0 s; a test in `beo_stream.rs` compares the two defaults) and both run the same outbound wait and no wait after the PTP master; `beo-stream` also does the REST JID lookup and polls the REST playback state. The record names the preroll and the waits it was taken with, so records of different configurations are not mixed up by accident.
+
+**`rest_playback_started` is not sound.** With timing on, `beo-stream` polls `GET /api/v1/playback/state` on the speaker every 100 ms (1 s request timeout, body read up to 64 KiB) from the moment the XMPP session is established and sets `rest_playback_started` at the first poll whose `state.value` is `started`. That is the speaker's REST playback state. It is not the instant a listener hears sound, and how far the two are apart is not established by this tool. The audible offset is measured with a microphone: `tools/mic_onset.py` finds the onset in a recording and `tools/mic_onset.py click-repeat` measures the repeatability of the click synchronisation (see the header of the script for its limits). The record keeps the first state value the poll read (`rest_poll.first_state`) and the number of failed polls (`rest_poll.errors`); a first state of `started` means the speaker already reported `started` when the first poll ran; what that says about the speaker's state before the session is not established.
+
+**Every way a run can end.** The table is printed and the record written when the run completes, when the speaker leaves, when a signal interrupts it and when it fails. A run that fails before the first milestone (for example the speaker's REST API is unreachable) still produces both, with no marks and every mark listed under "Not reached". A milestone that was not reached is never shown as zero. A record that cannot be written is reported as a warning on stderr and does not change the exit status.
+
+Example output (the numbers are placeholders `x.xxx`, not measured values, and the speaker address is a placeholder; the real table has one row per milestone and step that was reached):
+
+```
+Session-start timing (beo-stream 0.x.y, tone, speaker 192.168.1.10)
+  outcome: completed; preroll 3000 ms; lead 0 ms; mDNS backend avahi, variant none; waits outbound=event,bmca=zero,settle=none
+  grandmaster: observed
+  REST poll: first state "<state>", 0 failed polls
+Milestones (offset from start, since previous):
+  speaker JID resolved                                   x.xxx s  +x.xxx s
+  mDNS advertised                                        x.xxx s  +x.xxx s
+  ...
+Steps:
+  REST JID lookup                                        x.xxx s
+  mDNS advertise                                         x.xxx s
+  mDNS settle sleep                                      x.xxx s
+  grandmaster observation (timeout 5.00 s)               x.xxx s
+  BMCA wait                                              x.xxx s
+  target speaker follows our clock (first Delay_Req)     x.xxx s
+  XMPP outbound wait (timeout 5.00 s)                    x.xxx s
+  speaker handshake (inbound connection to its negotiation-request answered)  x.xxx s
+  preroll (fixed 3.00 s)                                 x.xxx s
+  ...
+Not reached: <names of the milestones that were not reached>
+Note: "REST playback state started" is the speaker's REST playback state ...
+```
+
+**The record (`beo-stream-timing/1`).** One JSON object per run with these fields: `schema`, `tool`, `version`, `subcommand`, `speaker_ip`, `t0_unix_ms` (wall-clock start), `preroll_ms`, `lead_ms`, `wait_variant` (the effective wait variants, `outbound=<v>,bmca=<v>,settle=<v>`), `fixed_waits_ms` (`mdns_settle`, `bmca_sleep`, `xmpp_outbound_delay`, each the length in milliseconds when that wait is fixed in this run and null when it ends on an event or does not run, and `grandmaster_timeout`), `mdns_backend` (`avahi`, `mdns-sd` or null when not reached), `mdns_variant` (the test-only variant name or null), `grandmaster_observed` (true, false or null), `rest_poll` (`interval_ms`, `first_state`, `errors`), `outcome` (`completed` at end of input, `speaker_left`, `interrupted`, `error`), `error` (text or null), `marks` (`name`, `offset_ms` with three decimals, `unix_ms`), `missing` (the names of the marks not reached) and `intervals` (`name`, `from` as `start` or a mark name, `to`, `duration_ms`, `fixed_ms` or null, `timeout_ms` or null: the cap of a wait that ends on an event). An interval whose start or end mark was not reached, or whose end is earlier than its start, is left out of the record.
+
+Aggregate several records of one configuration into a min/median/max table with the standard-library helper `tools/timing_summary.py`; runs whose outcome is not `completed` are counted and left out of the figures:
+
+```sh
+python3 -I tools/timing_summary.py --label "<speaker> <state>" runs/*.json
+```
+
+The measured baseline (Beosound Emerge 2738 and Beosound Level 6476, firmware 6.5.0.26, 2026-12-09: 5 runs per speaker from the idle-and-on state and 5 from network standby, the `Session` example as a separate comparison, and the microphone offset from REST `started` to the first sound) is in [Session Flow, section 18](../protocols/session-flow.md#18-session-start-timing). That baseline was taken with the three fixed waits and a 2000 ms preroll, so its totals do not describe the current defaults; the runs with the current waits are in the same section under [Shorter start](../protocols/session-flow.md#shorter-start-2026-12-14-and-2026-12-15).
 
 ## Options Reference
 
@@ -266,8 +374,10 @@ close to 0 and listen for dropouts.
 | `--ip` | string | — | Speaker IP address |
 | `--name` | string | — | Speaker friendly name, hostname or JID for mDNS resolution. Exact, case-insensitive match only; ambiguity is an error (use `--ip`) |
 | `--freq` | Hz (float) | `440.0` | Sine wave frequency (tone subcommand only) |
-| `--preroll-ms` | ms | `2000` | Silence preroll before audio; removes the session-start onset stutter. `0` = off |
-| `--lead-ms` | ms (-1000 to 1000) | `0` | Optional playout lead; **unverified tunable**, see above; negative values stamp earlier (untested). Also `BEO_LEAD_MS`; the flag wins |
+| `--preroll-ms` | ms | `3000` | Silence preroll before audio; removes the session-start onset stutter. `0` = off. Documented minimum `2000`, see [Silence Preroll](#silence-preroll---preroll-ms) |
+| `--lead-ms` | ms (-1000 to 1000) | `0` | Optional playout lead; **unverified tunable**, see above; negative values stamp earlier (-250 and -500 measured on one Level through the library, see above). Also `BEO_LEAD_MS`; the flag wins |
+| `--timing` | flag | off | Print the per-step session-start timing table on stderr at the end of the run; see [Session-Start Timing](#session-start-timing---timing) |
+| `--timing-json` | path | — | Write one `beo-stream-timing/1` record (JSON) per run to the path; does not print the table by itself |
 | `<file>` | path | — | WAV file to stream (play subcommand only, positional) |
 
 Either `--ip` or `--name` is required for all subcommands.
@@ -299,7 +409,7 @@ Step 6/8: XMPP established — receiver=192.168.1.10:30000 codec=lc3plus render_
 Step 7/8: Starting TCP heartbeat (port 1234)...
 Step 7/8: Heartbeat spawned
 Step 8/8: Starting RTP audio sender...
-Step 8/8: silence preroll = 2000 ms (200 frames) before audio
+Step 8/8: silence preroll = 3000 ms (300 frames) before audio
 Streaming: 00:00:10  1000 pkts  0 errors  ^C to stop
 ```
 
@@ -350,4 +460,17 @@ A second signal during the cleanup forces an immediate exit with the same code a
   The capture holds no audio quality record and no acoustic measurement was made.
 - **Does an Emerge alone on the LAN send PTP without a peer?** The live test of 2026-12-01 covered
   the Level only; the code advertises mDNS first and the Emerge was not tested without it.
+- **How reliably does `beo-stream` start with its current default waits?** With its current defaults
+  (all three changes together) `beo-stream` ran once per speaker on 2026-12-15 (Beosound Emerge 2738
+  and Beosound Level 6476, firmware 6.5.0.26) and started both times, see
+  [Session-Start Timing](#session-start-timing---timing). The code of the two waits is shared with
+  the library's `Session`. How often such a start fails over many runs is not measured.
+- **Does a long `beo-stream` run print the clock liveness line?** The tool logs one
+  `clock liveness:` line at `info` every 10 minutes (code-derived, `ptp_master::CLOCK_SUMMARY_PERIOD`
+  of 600 s). `beo-stream` was never run for 10 minutes or longer against a speaker, so the line has
+  not been seen live.
+- **Does a start reach our audio in under 5 s cold and under 2 s prepared?** Not with the defaults, by
+  estimate. The question and its figures are in
+  [Session Flow, Open Questions](../protocols/session-flow.md#open-questions); both targets are
+  missed there and remain open.
 - The questions listed under "What has NOT been checked" in the Playout Lead section above.

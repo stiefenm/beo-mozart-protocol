@@ -61,7 +61,9 @@
 //! of `run_rtp_sender_with_lead_signed` or `run_rtp_sender_with_lead`, or
 //! `beo-stream --lead-ms`) is the way to shift playout time. `Session` uses
 //! `SessionConfig::lead_ms`, default 0. The lead ranges from [`MIN_LEAD_MS`] to
-//! [`MAX_LEAD_MS`]; a negative lead is untested on hardware.
+//! [`MAX_LEAD_MS`]; negative leads of -250 and -500 were measured on one Beosound
+//! Level 6476 (2026-12-15, see `SessionConfig::lead_ms`), larger magnitudes are
+//! untested on hardware.
 //!
 //! Reproduce the figures with `python3 -I tools/bede_lead.py <capture.pcap>`;
 //! details in docs/rtp-bede.md, Render Delay Compensation.
@@ -234,9 +236,13 @@ pub const MAX_LEAD_MS: u32 = 1000;
 /// of -X therefore leaves a packet L - X instead of L to arrive.
 ///
 /// A negative lead larger in magnitude than L makes packets arrive after their play
-/// time. The expected result is dropouts or silence; this is **untested**, because
-/// no negative lead has been sent to a speaker. For comparison, the native leader of
-/// the reference capture stamps about 4 ms behind its own SPTP clock.
+/// time. The expected result is dropouts or silence; that case is **untested**.
+/// Leads of -250 and -500 were measured on one Beosound Level 6476 (live test,
+/// 2026-12-15, firmware 6.5.0.26): the audible start moved earlier by the lead's
+/// magnitude and the tone had no level drop (see
+/// [`SessionConfig::lead_ms`](crate::session::SessionConfig::lead_ms)); a lead
+/// beyond -500 and a Beosound Emerge are not measured. For comparison, the native
+/// leader of the reference capture stamps about 4 ms behind its own SPTP clock.
 ///
 /// `beo-stream --lead-ms` and
 /// [`SessionConfig::lead_ms`](crate::session::SessionConfig::lead_ms) reject values
@@ -507,8 +513,8 @@ where
 /// Identical to [`run_rtp_sender_with_lead`] except that `lead_ms` is signed: the
 /// counter feeding both the RTP timestamp and the BEDE playout value starts `lead_ms`
 /// away from the live clock (see [`initial_ptp_counter_ns_signed`]). A negative lead
-/// stamps each packet before its send time, saturating at 0; it is untested on hardware
-/// (see [`MIN_LEAD_MS`]). For a lead of 0 or more the output is byte-for-byte what
+/// stamps each packet before its send time, saturating at 0; what was measured on
+/// hardware is described at [`MIN_LEAD_MS`]. For a lead of 0 or more the output is byte-for-byte what
 /// [`run_rtp_sender_with_lead`] produces (same core).
 ///
 /// `lead_ms` is **not** range-checked here; callers should keep it within
@@ -596,8 +602,8 @@ where
 ///
 /// Same loop and counters as [`run_rtp_sender_with_stats`] except that `lead_ms` is
 /// signed (see [`initial_ptp_counter_ns_signed`]). A negative lead stamps each packet
-/// before its send time, saturating at 0; it is untested on hardware (see
-/// [`MIN_LEAD_MS`]). For a lead of 0 or more the output is byte-for-byte what
+/// before its send time, saturating at 0; what was measured on hardware is
+/// described at [`MIN_LEAD_MS`]. For a lead of 0 or more the output is byte-for-byte what
 /// [`run_rtp_sender_with_stats`] produces (same core).
 ///
 /// A successful send increments [`RtpSenderStats::sent`]; a failed send increments
@@ -1073,7 +1079,7 @@ mod tests {
         );
     }
 
-    // ── Signed playout lead (negative lead untested on hardware) ─────────────
+    // ── Signed playout lead ──────────────────────────────────────────────────
 
     #[test]
     fn test_lead_bounds_are_symmetric() {

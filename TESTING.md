@@ -173,9 +173,13 @@ network standby (`networkStandby`), with no REST call made to it before the run.
 `networkStandby` through Step 8/8 and `on` from about 12 s after the start; exit
 code 0. This is a single run on one model; the Beosound Emerge is untested.
 
-**Note:** `beo-stream` sends 2000 ms of silence (the preroll) before the audio
+**Note:** `beo-stream` sends 3000 ms of silence (the preroll) before the audio
 starts, so that the glitch at session start lands on silence. Change it with
-`--preroll-ms <MS>`; `--preroll-ms 0` turns it off. Both `--preroll-ms` and
+`--preroll-ms <MS>`; `--preroll-ms 0` turns it off. The smallest values at which
+no live test run was unclean were 2000 ms on one Beosound Emerge and
+1500 ms on one Beosound Level (firmware 6.5.0.26, 2026-12-15; the runs, the rule
+and the limits are in [docs/sptp-clock.md](docs/sptp-clock.md#convergence-behavior)).
+Both `--preroll-ms` and
 `--lead-ms` are accepted before or after the subcommand. See the
 [beo-stream page](book/src/tools/beo-stream.md) for the options.
 
@@ -229,7 +233,9 @@ running.
 
 Start-up prints one line per step on stderr (the library log lines that appear
 in between are left out here). Sample from an Emerge (2026-11-30, firmware
-6.5.0.26), addresses, identifiers and the clock id replaced by placeholders:
+6.5.0.26), addresses, identifiers and the clock id replaced by placeholders.
+The preroll line shows 2000 ms, the default of `beo-stream` then; a run with
+the current default prints `3000 ms (300 frames)`:
 
 ```
 beo-stream tone: freq=440 Hz -> 192.168.1.20
@@ -254,11 +260,17 @@ Streaming: 00:00:10  1000 pkts  0 errors  ^C to stop
 ```
 
 - **Setup time:** the first RTP packet went out 8.1, 8.4, 9.5 and 13.0 seconds
-  after the mDNS step in four runs against an Emerge (2026-11-30, firmware 6.5.0.26). The setup contains fixed
-  waits: 1 s after advertising (Step 2), 2 s after starting the PTP master
-  (Step 4) and 5 s for the speaker to discover the advertisement and connect
-  (Step 6), plus up to 5 s of grandmaster observation in Step 3. The tone
-  becomes audible after the preroll.
+  after the mDNS step in four runs against an Emerge (2026-11-30, firmware 6.5.0.26). Those runs had fixed
+  waits in the setup: 1 s after advertising (Step 2), 2 s after starting the PTP master
+  (Step 4) and 5 s before the outbound XMPP connection (Step 6), plus up to
+  5 s of grandmaster observation in Step 3. The current code has no wait in
+  Steps 2 and 4, and the Step 6 wait ends when the speaker's handshake is done
+  (at most 5 s). With these waits `beo-stream` sent its first RTP packet 1.11 s
+  (Emerge) and 1.25 s (Level) after the start, one run per speaker
+  (2026-12-15); the library's `Session` sent it 0.95 to 1.37 s
+  after the start in 16 runs (2026-12-15, see
+  [session-flow.md, section 18](docs/session-flow.md#shorter-start-2026-12-14-and-2026-12-15)).
+  The tone becomes audible after the preroll.
 - **Progress line:** `Streaming: HH:MM:SS  <pkts> pkts  <errors> errors  ^C to stop`.
   `pkts` counts the RTP packets sent, preroll included, one per 10 ms.
   `errors` counts failed RTP sends; a failed send is logged and skipped. On a

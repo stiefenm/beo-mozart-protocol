@@ -337,7 +337,7 @@ impl AvahiRecord {
 /// start with `+` (unresolved announcements), IPv6 records (one record exists per
 /// protocol; IPv4 matches the scan's address preference) and malformed lines are
 /// ignored. Instance, hostname and TXT entries are unescaped with
-/// [`avahi_unescape`]. The TXT part is everything after the ninth `;`, so a `;`
+/// `avahi_unescape`. The TXT part is everything after the ninth `;`, so a `;`
 /// inside a TXT value does not split the entry.
 pub fn parse_avahi_browse(stdout: &str) -> Vec<AvahiRecord> {
     let mut records = Vec::new();
@@ -732,135 +732,6 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ProgressClearingWriter {
     }
 }
 
-// ── mDNS advertising ──────────────────────────────────────────────────────────
-//
-// Deprecated shims. The avahi publisher, its start-up sweep and its exit handling
-// live in `beo_mozart::mdns` since 0.2.1; beo-stream calls the library directly.
-
-/// Handle returned by [`advertise_mdns`] that keeps the chosen mDNS strategy alive.
-///
-/// Deprecated: [`advertise_mdns`] now returns [`MdnsHandle::Library`] wrapping a
-/// [`beo_mozart::mdns::MdnsAdvertisement`], which withdraws the services with either
-/// backend on drop. Use `beo_mozart::mdns::advertise_services_with` and keep the
-/// `MdnsAdvertisement` instead.
-///
-/// Dropping this handle stops mDNS advertisement:
-/// - [`MdnsHandle::Avahi`] — sends SIGTERM to every child in the vector (so an
-///   avahi-publish-service child withdraws its entry group), waits up to 500 ms, then
-///   kills and reaps whatever is left. No zombie remains. Nothing in beo-tools creates
-///   this variant any more.
-/// - [`MdnsHandle::Library`] — drops the [`beo_mozart::mdns::MdnsAdvertisement`], which
-///   withdraws the services (avahi publishers terminated, or mdns-sd goodbyes).
-#[deprecated(
-    since = "0.2.1",
-    note = "use beo_mozart::mdns::advertise_services_with and keep the MdnsAdvertisement"
-)]
-pub enum MdnsHandle {
-    /// Child processes that are terminated and reaped on drop.
-    Avahi(Vec<std::process::Child>),
-    /// The library's advertisement guard. Dropping it withdraws the services.
-    Library(beo_mozart::mdns::MdnsAdvertisement),
-}
-
-#[allow(deprecated)]
-impl Drop for MdnsHandle {
-    fn drop(&mut self) {
-        match self {
-            MdnsHandle::Avahi(children) => terminate_and_reap(children),
-            MdnsHandle::Library(_advertisement) => {
-                // Nothing to do here: the field is dropped right after this body runs
-                // and `MdnsAdvertisement::drop` withdraws the services.
-            }
-        }
-    }
-}
-
-/// Grace period between SIGTERM and SIGKILL for [`MdnsHandle::Avahi`] children.
-const CHILD_TERM_GRACE: Duration = Duration::from_millis(500);
-
-/// Send SIGTERM to `pid` via `kill -TERM <pid>` (argv only, no shell).
-///
-/// Returns the failure description when the command could not run or reported failure.
-fn send_sigterm(pid: u32) -> Result<(), String> {
-    match Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(format!("kill exited with {status}")),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-/// Terminate and reap child processes: SIGTERM, up to [`CHILD_TERM_GRACE`] of polling,
-/// then `Child::kill` and `wait`. Children that already exited are only reaped, never
-/// signalled (their pid could have been reused).
-fn terminate_and_reap(children: &mut [std::process::Child]) {
-    let mut alive = Vec::new();
-    for (i, child) in children.iter_mut().enumerate() {
-        if matches!(child.try_wait(), Ok(None)) {
-            let _ = send_sigterm(child.id());
-            alive.push(i);
-        }
-    }
-    let deadline = std::time::Instant::now() + CHILD_TERM_GRACE;
-    while !alive.is_empty() && std::time::Instant::now() < deadline {
-        alive.retain(|&i| matches!(children[i].try_wait(), Ok(None)));
-        if !alive.is_empty() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-    for i in alive {
-        let _ = children[i].kill();
-        let _ = children[i].wait();
-    }
-}
-
-/// Terminate this user's left-over `avahi-publish-service` processes for `our_name`.
-///
-/// Deprecated shim: delegates to `beo_mozart::mdns::sweep_stale_publishers`, which
-/// spares the publishers of any running program that uses the library (they carry
-/// `BEO_MOZART_AVAHI_OWNER=<pid>`) and keeps the old parent-name rule for unmarked
-/// publishers of beo-stream before 0.2.1. Returns the number of processes signalled;
-/// always `0` on non-Linux hosts.
-#[deprecated(since = "0.2.1", note = "use beo_mozart::mdns::sweep_stale_publishers")]
-pub fn sweep_stale_advertisers(our_name: &str) -> usize {
-    beo_mozart::mdns::sweep_stale_publishers(our_name)
-}
-
-/// Advertise the two mDNS services the library advertises for Beolink Multiroom
-/// participation (whether a speaker needs both is untested, see
-/// `docs/mdns-services.md`).
-///
-/// Deprecated shim: calls `beo_mozart::mdns::advertise_services_with` with
-/// `MdnsBackend::Auto` (which sweeps stale publishers, then uses
-/// avahi-publish-service when it is on PATH and avahi-daemon is reachable, and the
-/// mdns-sd responder otherwise) and returns the result as [`MdnsHandle::Library`].
-/// Every beo-stream hardware run before 2026-12-01 used the avahi path, as
-/// `docs/mdns-services.md` states.
-///
-/// # Returns
-///
-/// An [`MdnsHandle`] that must be kept alive (bound to a variable) for as long as
-/// mDNS advertisement is required. When the handle is dropped, advertisement stops.
-#[deprecated(
-    since = "0.2.1",
-    note = "use beo_mozart::mdns::advertise_services_with(jid, name, MdnsBackend::Auto)"
-)]
-#[allow(deprecated)]
-pub fn advertise_mdns(our_jid: &str, our_name: &str) -> anyhow::Result<MdnsHandle> {
-    let advertisement = beo_mozart::mdns::advertise_services_with(
-        our_jid,
-        our_name,
-        beo_mozart::mdns::MdnsBackend::Auto,
-    )
-    .map_err(|e| anyhow::anyhow!("mDNS advertising failed: {}", e))?;
-    Ok(MdnsHandle::Library(advertisement))
-}
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -978,8 +849,6 @@ mod tests {
         let text = super::format_progress("Streaming", std::time::Duration::from_secs(83), 8302, 0);
         assert_eq!(text, "Streaming: 00:01:23  8302 pkts  0 errors  ^C to stop");
     }
-    #[allow(deprecated)]
-    use super::MdnsHandle;
     use super::{
         attach_firmware, avahi_unescape, firmware_from_records, is_self_advertisement,
         match_speaker_name, parse_avahi_browse, resolve_speaker_ip, DiscoveredSpeaker,
@@ -1248,113 +1117,6 @@ mod tests {
         .expect("blank name must be rejected before any discovery starts");
         let err = res.unwrap_err().to_string();
         assert!(err.contains("empty"), "{err}");
-    }
-
-    #[cfg(target_os = "linux")]
-    fn proc_gone(pid: u32, within: std::time::Duration) -> bool {
-        let end = std::time::Instant::now() + within;
-        while std::time::Instant::now() < end {
-            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        !std::path::Path::new(&format!("/proc/{pid}")).exists()
-    }
-
-    #[cfg(target_os = "linux")]
-    fn spawn_sleep(secs: &str) -> std::process::Child {
-        std::process::Command::new("sleep")
-            .arg(secs)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("failed to spawn sleep — required for this test")
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[allow(deprecated)]
-    fn test_mdns_handle_drop_reaps_children() {
-        let child = spawn_sleep("300");
-        let pid = child.id();
-        drop(MdnsHandle::Avahi(vec![child]));
-        assert!(
-            proc_gone(pid, std::time::Duration::from_secs(1)),
-            "pid {pid} still has a /proc entry after drop (zombie or alive)"
-        );
-    }
-
-    /// Verify that dropping `MdnsHandle::Avahi` kills the child processes.
-    ///
-    /// Spawns a harmless `sleep 300` process, wraps it in `MdnsHandle::Avahi`,
-    /// drops the handle, then checks the process has been killed by reading
-    /// `/proc/{pid}/status` — a Zombie state counts as terminated for our purposes
-    /// since the process is no longer running.
-    ///
-    /// On Linux, after `kill()` the child becomes a Zombie (Z state) until the
-    /// parent calls `wait()`. We check for both "no proc entry" (waited) and
-    /// "Zombie" state (killed, awaiting wait).
-    #[test]
-    #[allow(deprecated)]
-    fn test_mdns_handle_avahi_drop_kills_children() {
-        let child = std::process::Command::new("sleep")
-            .arg("300")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("failed to spawn sleep — required for this test");
-
-        let pid = child.id();
-        let handle = MdnsHandle::Avahi(vec![child]);
-
-        // Confirm the process is alive before drop. Under load a freshly spawned child can
-        // still be in D (uninterruptible wait, e.g. while exec pages in the binary), so any
-        // live state counts: S, R or D.
-        let status_before =
-            std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap_or_default();
-        assert!(
-            status_before.contains("State:\tS")
-                || status_before.contains("State:\tR")
-                || status_before.contains("State:\tD"),
-            "sleep process (pid={}) should be alive (S, R or D) before drop, got: {}",
-            pid,
-            status_before
-                .lines()
-                .find(|l| l.starts_with("State:"))
-                .unwrap_or("(no state line)")
-        );
-
-        // Drop the handle — this should kill the child.
-        drop(handle);
-
-        // After kill(), the process is either:
-        // - Gone entirely (no /proc entry) — if something else waited for it
-        // - A Zombie (Z state) — killed but not yet waited on
-        // Either way it is no longer running, which is what we verify. Poll for up to 2 s
-        // instead of a fixed short sleep, so a loaded machine does not fail the test.
-        let running = |st: &str| {
-            st.contains("State:\tS") || st.contains("State:\tR") || st.contains("State:\tD")
-        };
-        let mut status_after = String::new();
-        for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            status_after =
-                std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap_or_default();
-            if !running(&status_after) {
-                break;
-            }
-        }
-        let is_still_running = running(&status_after);
-        assert!(
-            !is_still_running,
-            "sleep process (pid={}) should not be running after MdnsHandle::Avahi drop; state: {}",
-            pid,
-            status_after
-                .lines()
-                .find(|l| l.starts_with("State:"))
-                .unwrap_or("(process gone)")
-        );
     }
 
     /// Verify the LC3plus encoder can be created and successfully encodes 480 zero

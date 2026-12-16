@@ -46,17 +46,17 @@ Pre-built binaries for Linux and macOS are available on [GitHub Releases](https:
 
 ## Using the library
 
-The [`beo-mozart`](crates/beo-mozart) crate (version 0.2.1, Rust 1.88 or newer, not published on crates.io) implements the steps of [Building an Integration](#building-an-integration) below, and the `beo-stream` tool is built on it (code-derived). Depend on it as a git dependency pinned to the release tag:
+The [`beo-mozart`](crates/beo-mozart) crate (version 0.3.0, Rust 1.88 or newer, not published on crates.io) implements the steps of [Building an Integration](#building-an-integration) below, and the `beo-stream` tool is built on it (code-derived). Depend on it as a git dependency pinned to the release tag:
 
 ```toml
 [dependencies]
-beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.2.1", default-features = false, features = ["tokio"] }
+beo-mozart = { git = "https://github.com/stiefenm/beo-mozart-protocol", tag = "v0.3.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
 `default-features = false` skips the default `codec-lc3plus` feature. That feature compiles the C library liblc3 (a C compiler is needed) and enables the crate's LC3plus encoder, the `codec` module, added in version 0.2.1; add `"codec-lc3plus"` to `features` to use it (code-derived). The `tokio` feature enables `Session` and the async `run_*` functions.
 
-Changes between versions, including breaking ones, are listed in [CHANGELOG.md](CHANGELOG.md). Version 0.2.0 makes `SessionConfig` `#[non_exhaustive]`, so build it with `SessionConfig::new` and then set its fields; a `match` on the error enum `BeoMozartError` now needs a wildcard arm.
+Changes between versions, including breaking ones, are listed in [CHANGELOG.md](CHANGELOG.md). Version 0.2.0 makes `SessionConfig` `#[non_exhaustive]`, so build it with `SessionConfig::new` and then set its fields; a `match` on the error enum `BeoMozartError` now needs a wildcard arm. Version 0.3.0 has breaking changes; how to move from 0.2.1 is in [Migrating from 0.2.1](CHANGELOG.md#migrating-from-021).
 
 | Module | Implements |
 |--------|------------|
@@ -71,6 +71,8 @@ Changes between versions, including breaking ones, are listed in [CHANGELOG.md](
 | `session` | [Session Flow](docs/session-flow.md) (runs all of the above in order) |
 
 **Encoding audio.** `Session::run_with_source` takes a closure that returns one pre-encoded 312-byte dual-mono LC3plus frame (two 156-byte halves, 10 ms of audio) per call; an empty `Vec` ends the stream (code-derived). With the `codec-lc3plus` feature, [`codec::Lc3PlusStereoEncoder`](crates/beo-mozart/src/codec.rs) encodes 10 ms of interleaved 48 kHz 16-bit stereo PCM (960 samples) into that frame, the left channel's half first; which half a speaker plays on its left has not been tested. `beo-stream` uses the same encoder, and [`beo_stream.rs`](crates/beo-tools/src/bin/beo_stream.rs) is the reference flow for producing and sending frames.
+
+**Prepare, events and stop.** `Session::prepare` sets a session up to the speaker's `session-request` ahead of Play, returns a stream of session events (the first RTP packet, the end and its reason, and with the opt-in `watcher` feature the speaker's pause and resume) and a handle that stops the session from any task; the audio starts with `start()`. See [Prepare, events and stop](book/src/library.md#prepare-events-and-stop) and [Session Flow, section 20](docs/session-flow.md#20-prepared-sessions-and-session-events) for the live evidence.
 
 The long form, with the runnable session example and its evidence, is [book/src/library.md](book/src/library.md).
 
@@ -99,7 +101,7 @@ The long form, with the runnable session example and its evidence, is [book/src/
 
 ## Building an Integration
 
-This is the sequence the `beo-stream` tool implements: resolve the speaker's identity via REST, advertise your presence via mDNS, adopt the current PTP grandmaster's epoch and take over, run the SPTP responder, complete the XMPP handshake, then send the heartbeat and the RTP audio. The reference capture shows only the later part of a session (from the ConnectRequest to the Disconnect); the earlier steps rest on the library's code and on dated live runs, and each step below says which. In four live runs against a Beosound Emerge (2026-11-30, firmware 6.5.0.26) the first RTP packet went out 8.1, 8.4, 9.5 and 13.0 s after the mDNS step.
+This is the sequence the `beo-stream` tool implements: resolve the speaker's identity via REST, advertise your presence via mDNS, adopt the current PTP grandmaster's epoch and take over, run the SPTP responder, complete the XMPP handshake, then send the heartbeat and the RTP audio. The reference capture shows only the later part of a session (from the ConnectRequest to the Disconnect); the earlier steps rest on the library's code and on dated live runs, and each step below says which. In four live runs against a Beosound Emerge (2026-11-30, firmware 6.5.0.26) the first RTP packet went out 8.1, 8.4, 9.5 and 13.0 s after the mDNS step; those runs had fixed waits of 1 s, 2 s and 5 s in the setup. With the waits as they are in the code now, the library's `Session` sent its first RTP packet 0.95 to 1.37 s after the start in 16 live runs against an Emerge and a Level (2026-12-15, firmware 6.5.0.26; [session-flow.md, section 18](docs/session-flow.md#shorter-start-2026-12-14-and-2026-12-15)); `beo-stream` with the same waits, one run per speaker, sent its first RTP packet 1.11 s (Emerge) and 1.25 s (Level) after the start (2026-12-15).
 
 ```mermaid
 sequenceDiagram
@@ -116,11 +118,12 @@ sequenceDiagram
     G->>L: PTP Sync (224.0.0.107:3319, multicast, any source)
     L->>S: Announce (Priority1=0, every 2s)
     L->>S: Sync + Follow_Up (every 1s)
-    Note over L,S: Library waits 2 s after starting its PTP master
+    Note over L,S: No wait here (0.2.1 slept 2 s after starting its PTP master)
 
     Note over L,S: 3. XMPP (burst from the library, the rest from the capture)
     S->>L: TCP connect :5222, stream:stream (live runs)
     L->>S: stream:stream + disco#info + unsubscribe + negotiation-request
+    Note over L,S: Library waits for the speaker's handshake (at most 5 s)
     L->>S: ConnectRequest (outbound :5222)
     S->>L: _notification-subscribe
     L->>S: FullStatus
@@ -142,7 +145,7 @@ First, resolve the speaker's JID via `GET /api/v1/beolink/self` — this also se
 
 **Adopt the current grandmaster's epoch, then take over** (code-derived). Listen on 224.0.0.107:3319 for up to 5 s and take the first valid PTP Sync from any source. Do not filter by the target's address: in the capture exactly one speaker, the Emerge, announces itself as grandmaster and sends all Sync messages, and the other speaker only sends Delay_Req. In the beo-stream logs of the 2026-12-01 hardware runs the grandmaster was the other speaker on the network, and in one run the target speaker itself. Read both seconds and nanoseconds and compute the epoch with checked arithmetic. If no Sync arrives within 5 s, the library starts from `DEFAULT_EPOCH_NS` (1500 s); this fallback is untested on hardware (see the [open question](docs/ptp-clock.md#open-questions)). What the epoch counts is not established, and neither is whether a speaker would slave cleanly to a different epoch (see [docs/ptp-clock.md](docs/ptp-clock.md#epoch-adoption)); the library adopts the epoch so that its Sync values continue the grandmaster's clock.
 
-Then send PTP Announce messages with Priority1=0 every 2 seconds, and Sync/Follow\_Up every 1 second from the adopted epoch (code-derived). The Emerge in the capture announces Priority1=126. In the hardware run of 2026-11-29 (Beosound Level as target, firmware not recorded) the Level sent Delay_Req to the library and audio played; a takeover against a speaker that announces a value below 126 was not tested. The library waits 2 seconds after starting its PTP master before the XMPP step. See [docs/ptp-clock.md](docs/ptp-clock.md#epoch-adoption) for packet layouts and non-standard port details.
+Then send PTP Announce messages with Priority1=0 every 2 seconds, and Sync/Follow\_Up every 1 second from the adopted epoch (code-derived). The Emerge in the capture announces Priority1=126. In the hardware run of 2026-11-29 (Beosound Level as target, firmware not recorded) the Level sent Delay_Req to the library and audio played; a takeover against a speaker that announces a value below 126 was not tested. The library goes on to the XMPP step without a wait; version 0.2.1 slept 2 seconds after starting its PTP master, and live A/B runs of 2026-12-15 on an Emerge and a Level (3 runs per speaker each way) started cleanly in every run with and without it ([docs/session-flow.md, section 18](docs/session-flow.md#shorter-start-2026-12-14-and-2026-12-15)). See [docs/ptp-clock.md](docs/ptp-clock.md#epoch-adoption) for packet layouts and non-standard port details.
 
 ### 3. XMPP Handshake (port 5222)
 
@@ -173,7 +176,7 @@ With this burst the Level went on to send `_notification-subscribe` and `session
 
 ### 4. Audio Streaming (ports 30000 + 3195)
 
-Once the session is established, send RTP to the address in `session-request`. The library first sends silence frames (zero-valued PCM through the LC3plus encoder) for 2 seconds by default (`--preroll-ms`); the native leader in the capture sends no preroll, its first 3,460 RTP payloads are all different. Live tests on a Beosound Level (2026-11-30 and 2026-12-01) started cleanly with a 2 s or 3 s preroll and chopped the first 1 to 1.5 s without one (see [docs/sptp-clock.md](docs/sptp-clock.md#convergence-behavior)). In the capture the listener sends SPTP Delay_Req on UDP port 3195 in an initial run of 10 exchanges and then in groups about every 3.2 s; respond with SPTP Sync + Follow\_Up. See [docs/sptp-clock.md](docs/sptp-clock.md) for SPTP timestamp format and [docs/rtp-bede.md](docs/rtp-bede.md) for the BEDE header extension layout.
+Once the session is established, send RTP to the address in `session-request`. The library first sends silence frames (zero-valued PCM through the LC3plus encoder) for 3 seconds by default (`SessionConfig::preroll_secs` in the library, `--preroll-ms` in `beo-stream`); the native leader in the capture sends no preroll, its first 3,460 RTP payloads are all different. Live tests on a Beosound Level (2026-11-30 and 2026-12-01) started cleanly with a 2 s or 3 s preroll and chopped the first 1 to 1.5 s without one. The smallest preroll with which both speakers still started cleanly in microphone runs on 2026-12-15 (one Beosound Emerge and one Beosound Level, firmware 6.5.0.26) was 2000 ms for a start right after the session is set up and 370 ms for a prepared session started after a 30 s hold (the Level alone managed 1500 ms and 0 ms), judged by a rule that tolerates a level drop in the first 5 s of the tone; both can be set (see [docs/sptp-clock.md](docs/sptp-clock.md#convergence-behavior) for the runs, the rule and the limits). In the capture the listener sends SPTP Delay_Req on UDP port 3195 in an initial run of 10 exchanges and then in groups about every 3.2 s; respond with SPTP Sync + Follow\_Up. See [docs/sptp-clock.md](docs/sptp-clock.md) for SPTP timestamp format and [docs/rtp-bede.md](docs/rtp-bede.md) for the BEDE header extension layout.
 
 ### 5. Heartbeat (port 1234)
 

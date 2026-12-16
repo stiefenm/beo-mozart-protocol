@@ -19,6 +19,13 @@
 //! - **mdns-sd**: the in-process responder of the `mdns-sd` crate, on every
 //!   platform. [`advertise_services`] always uses it.
 //!
+//! Both backends build their records from one private description, so they
+//! publish the same service types, instance names, ports and TXT keys in the
+//! same order: `_beocore._tcp` with the JID as instance, and
+//! `_bangolufsen._tcp` with the instance `<name>-<run id>` and no `jid` key.
+//! They differ in the SRV host name, the interfaces and address records, and
+//! how the records are withdrawn (see [`advertise_services_with`]).
+//!
 //! The library installs no signal handler. Dropping the [`MdnsAdvertisement`]
 //! withdraws the services with either backend; a program that wants an
 //! orderly end on SIGINT or SIGTERM handles the signal itself and lets the
@@ -43,7 +50,6 @@
 //! library announces by multicast DNS, so every host on the link can read the
 //! TXT records it advertises.
 
-use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
@@ -69,12 +75,7 @@ const WITHDRAW_TIMEOUT: Duration = Duration::from_secs(1);
 /// The model prefix `9999` and item number `0000001` are synthetic values
 /// that do not conflict with real B&O product JIDs.
 pub fn generate_jid() -> String {
-    let epoch_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs();
-    let run_id = epoch_secs % 100_000_000;
-    format!("9999.0000001.{}@products.bang-olufsen.com", run_id)
+    format!("9999.0000001.{}@products.bang-olufsen.com", run_id_now())
 }
 
 // ── TXT record builders ──────────────────────────────────────────────────
@@ -107,22 +108,39 @@ pub fn build_beocore_txt_records(jid: &str, name: &str) -> Vec<(String, String)>
 /// a non-speaker device. The `fv` (firmware version) matches a version the
 /// speakers recognize.
 ///
+/// Returns the fifteen pairs both backends publish, in wire order, without a
+/// `jid` key. The `jid` argument is not used and is kept for the signature:
+/// the real speakers' records carry no `jid` key on this service, and a live
+/// matrix on two speakers (firmware 6.5.0.26) showed that adding it changes
+/// nothing a speaker reacts to, so the default advertisement stays on the
+/// shape of the real speakers.
+///
 /// Returns a vector of `(key, value)` string pairs.
-pub fn build_bangolufsen_txt_records(jid: &str, name: &str) -> Vec<(String, String)> {
-    let run_id = {
-        let epoch_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_secs();
-        (epoch_secs % 100_000_000).to_string()
-    };
+pub fn build_bangolufsen_txt_records(_jid: &str, name: &str) -> Vec<(String, String)> {
+    bangolufsen_txt(name, run_id_now())
+}
 
+/// The run id of this advertisement: unix seconds modulo 100 000 000, the
+/// number in the JID of [`generate_jid`], in the `sn` TXT value and in the
+/// `_bangolufsen._tcp` instance name `<name>-<run id>`.
+fn run_id_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
+        % 100_000_000
+}
+
+/// The fifteen `_bangolufsen._tcp` TXT pairs without a `jid` key, in wire
+/// order, as both backends publish them. [`MdnsVariant::BangolufsenJid`] is
+/// the only shape that appends a `jid` pair.
+fn bangolufsen_txt(name: &str, run_id: u64) -> Vec<(String, String)> {
     vec![
         ("wa".to_string(), "00:00:00:00:00:01".to_string()),
         ("ua".to_string(), "00:00:00:00:00:02".to_string()),
         ("tn".to_string(), "9999".to_string()),
         ("sr".to_string(), "s".to_string()),
-        ("sn".to_string(), run_id),
+        ("sn".to_string(), run_id.to_string()),
         ("pp".to_string(), "0".to_string()),
         ("in".to_string(), "0000001".to_string()),
         ("hr".to_string(), "g".to_string()),
@@ -133,8 +151,157 @@ pub fn build_bangolufsen_txt_records(jid: &str, name: &str) -> Vec<(String, Stri
         ("cf".to_string(), "0".to_string()),
         ("bu".to_string(), "/api/v1/".to_string()),
         ("ba".to_string(), "00:00:00:00:00:04".to_string()),
-        ("jid".to_string(), jid.to_string()),
     ]
+}
+
+/// `our_name` lower-cased with spaces replaced by hyphens: the host name of
+/// the mdns-sd backend and the instance stem of the `-mdns` shape.
+fn slug(our_name: &str) -> String {
+    our_name.to_lowercase().replace(' ', "-")
+}
+
+// ── Test-only advertisement variants ─────────────────────────────────────
+
+/// One advertisement variant of the live matrix of mDNS fields (test-only).
+///
+/// Every variant except [`MdnsVariant::Control`] changes exactly one field
+/// against the control, which is the avahi output of the library's default
+/// run. The matrix measures which advertised fields a speaker reads; see
+/// `docs/mdns-services.md`. Every variant keeps the synthetic
+/// `9999.0000001.<run_id>` identity, `tn=9999` and the dummy MAC values, so a
+/// variant cannot be mistaken for a B&O product.
+///
+/// Production code uses [`advertise_services_with`]; variants are published
+/// through [`advertise_services_with_variant`] with [`MdnsBackend::Avahi`]
+/// only.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdnsVariant {
+    /// The default advertisement of both backends (the avahi output of earlier
+    /// releases).
+    Control,
+    /// The `_beocore._tcp` instance is `<our_name>-<run_id>` instead of the
+    /// JID; the `jid` TXT key keeps the JID.
+    BeocoreInstanceName,
+    /// The `_beocore._tcp` TXT record has no `jid` key.
+    BeocoreNoJid,
+    /// The `_beocore._tcp` `jid` TXT value is a second synthetic JID that
+    /// differs from the instance (see [`mismatch_jid`]).
+    BeocoreJidMismatch,
+    /// The `_bangolufsen._tcp` instance is `<slug>-mdns` (the mdns-sd shape).
+    BangolufsenInstanceMdns,
+    /// The `_bangolufsen._tcp` TXT record ends with a `jid` key (the mdns-sd
+    /// shape).
+    BangolufsenJid,
+}
+
+impl MdnsVariant {
+    /// Every variant, in matrix order.
+    pub const ALL: [MdnsVariant; 6] = [
+        MdnsVariant::Control,
+        MdnsVariant::BeocoreInstanceName,
+        MdnsVariant::BeocoreNoJid,
+        MdnsVariant::BeocoreJidMismatch,
+        MdnsVariant::BangolufsenInstanceMdns,
+        MdnsVariant::BangolufsenJid,
+    ];
+
+    /// The name used on the command line and in logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            MdnsVariant::Control => "control",
+            MdnsVariant::BeocoreInstanceName => "beocore-instance-name",
+            MdnsVariant::BeocoreNoJid => "beocore-no-jid",
+            MdnsVariant::BeocoreJidMismatch => "beocore-jid-mismatch",
+            MdnsVariant::BangolufsenInstanceMdns => "bangolufsen-instance-mdns",
+            MdnsVariant::BangolufsenJid => "bangolufsen-jid",
+        }
+    }
+
+    /// The variant called `name`. The comparison is exact: case-sensitive,
+    /// and the library does not trim.
+    pub fn from_name(name: &str) -> Option<MdnsVariant> {
+        MdnsVariant::ALL.into_iter().find(|v| v.name() == name)
+    }
+}
+
+/// The second synthetic JID of [`MdnsVariant::BeocoreJidMismatch`]:
+/// `9999.0000001.<(run_id + 50000000) % 100000000>@products.bang-olufsen.com`.
+/// It stays in the `9999.0000001.` family and differs from the JID of the same
+/// run id by half the run-id range.
+fn mismatch_jid(run_id: u64) -> String {
+    format!(
+        "9999.0000001.{}@products.bang-olufsen.com",
+        (run_id + 50_000_000) % 100_000_000
+    )
+}
+
+/// One advertised DNS-SD record as plain data, so that a backend only maps it
+/// to its own API.
+struct ServiceRecord {
+    /// The service type without the `.local.` suffix, for example
+    /// `_beocore._tcp`.
+    service_type: &'static str,
+    port: u16,
+    instance: String,
+    /// TXT key and value pairs in wire order.
+    txt: Vec<(String, String)>,
+}
+
+/// The two records the library advertises for one run.
+struct ServiceSpec {
+    beocore: ServiceRecord,
+    bangolufsen: ServiceRecord,
+}
+
+impl ServiceSpec {
+    /// The records of `variant` for `our_jid` and `our_name`; `run_id` is the
+    /// run id of this advertisement ([`run_id_now`]).
+    ///
+    /// [`MdnsVariant::Control`] is what both backends publish by default; it
+    /// reproduces what the avahi backend published before the variants
+    /// existed.
+    fn new(our_jid: &str, our_name: &str, run_id: u64, variant: MdnsVariant) -> ServiceSpec {
+        let mut beocore = ServiceRecord {
+            service_type: "_beocore._tcp",
+            port: 5222,
+            instance: our_jid.to_string(),
+            txt: build_beocore_txt_records(our_jid, our_name),
+        };
+        let mut bangolufsen = ServiceRecord {
+            service_type: "_bangolufsen._tcp",
+            port: 80,
+            instance: format!("{our_name}-{run_id}"),
+            txt: bangolufsen_txt(our_name, run_id),
+        };
+        match variant {
+            MdnsVariant::Control => {}
+            MdnsVariant::BeocoreNoJid => beocore.txt.retain(|(key, _)| key != "jid"),
+            MdnsVariant::BeocoreInstanceName => {
+                beocore.instance = format!("{our_name}-{run_id}");
+            }
+            MdnsVariant::BeocoreJidMismatch => {
+                for (key, value) in &mut beocore.txt {
+                    if key == "jid" {
+                        *value = mismatch_jid(run_id);
+                    }
+                }
+            }
+            MdnsVariant::BangolufsenInstanceMdns => {
+                bangolufsen.instance = format!("{}-mdns", slug(our_name));
+            }
+            MdnsVariant::BangolufsenJid => {
+                bangolufsen
+                    .txt
+                    .push(("jid".to_string(), our_jid.to_string()));
+            }
+        }
+        ServiceSpec {
+            beocore,
+            bangolufsen,
+        }
+    }
 }
 
 // ── Backend selection ─────────────────────────────────────────────────────
@@ -312,6 +479,9 @@ impl Drop for MdnsAdvertisement {
 /// The hostname is derived from `our_name`: lower-cased with spaces replaced
 /// by hyphens, and `.local.` appended per mDNS convention.
 ///
+/// The records are the ones [`advertise_services_with`] describes for both
+/// backends.
+///
 /// Addresses come from every interface mdns-sd selects (IPv4 and IPv6,
 /// including loopback and virtual bridges) and follow address changes. The
 /// XMPP listener accepts IPv4 only. Restricting announcements to the
@@ -343,7 +513,9 @@ fn advertise_with_mdns_sd(
     // used for `register` is a clone; a `ServiceDaemon` has no `Drop`.)
     let advertisement = MdnsAdvertisement::from_daemon(daemon.clone());
 
-    for info in build_service_infos(our_jid, our_name)? {
+    let spec = ServiceSpec::new(our_jid, our_name, run_id_now(), MdnsVariant::Control);
+    let hostname = format!("{}.local.", slug(our_name));
+    for info in build_service_infos(&spec, &hostname)? {
         daemon
             .register(info)
             .map_err(|e| BeoMozartError::Mdns(e.to_string()))?;
@@ -366,16 +538,22 @@ fn advertise_with_mdns_sd(
 /// publishers must survive), so async code calls it from a blocking context,
 /// for example `tokio::task::spawn_blocking`.
 ///
-/// The two backends publish the same TXT keys with two differences:
+/// Both backends publish the same records: `_beocore._tcp` on port 5222 with
+/// the instance `our_jid`, and `_bangolufsen._tcp` on port 80 with the
+/// instance `<our_name>-<run_id>` (run id = unix seconds modulo 100 000 000)
+/// and a TXT record without a `jid` key; the TXT keys are the same and in the
+/// same order. They differ only in what is not a record field the library
+/// chooses:
 ///
-/// - avahi: the `_bangolufsen._tcp` instance is `<our_name>-<run_id>` (run id
-///   = unix seconds modulo 100 000 000) and its TXT record has no `jid` key;
-///   the host name is the one avahi-daemon announces.
-/// - mdns-sd: the `_bangolufsen._tcp` instance is `<slug>-mdns` and its TXT
-///   record ends with a `jid` key; the host name is `<slug>.local.` (`slug` =
-///   `our_name` lower-cased, spaces replaced by hyphens).
-///
-/// The `_beocore._tcp` instance is `our_jid` with both.
+/// - the SRV host name: avahi-daemon announces its own host name, mdns-sd
+///   announces `<slug>.local.` (`slug` = `our_name` lower-cased, spaces
+///   replaced by hyphens);
+/// - the interfaces and address records: mdns-sd announces on every
+///   interface that has an address, avahi-daemon on its own set of
+///   interfaces;
+/// - the withdrawal: dropping the advertisement ends the avahi publishers,
+///   which withdraw their entries, or shuts the mdns-sd daemon down, which
+///   sends the goodbyes.
 ///
 /// # Errors
 ///
@@ -388,11 +566,38 @@ pub fn advertise_services_with(
     our_name: &str,
     backend: MdnsBackend,
 ) -> Result<MdnsAdvertisement, BeoMozartError> {
+    advertise_services_with_variant(our_jid, our_name, backend, MdnsVariant::Control)
+}
+
+/// [`advertise_services_with`] for one [`MdnsVariant`] (test-only).
+///
+/// A variant other than [`MdnsVariant::Control`] needs
+/// [`MdnsBackend::Avahi`]; with any other backend the call returns
+/// [`BeoMozartError::Mdns`] naming the variant, before the sweep and before
+/// any publisher starts. With [`MdnsVariant::Control`] it is exactly
+/// [`advertise_services_with`].
+///
+/// # Errors
+///
+/// The errors of [`advertise_services_with`], and the refusal above.
+#[doc(hidden)]
+pub fn advertise_services_with_variant(
+    our_jid: &str,
+    our_name: &str,
+    backend: MdnsBackend,
+    variant: MdnsVariant,
+) -> Result<MdnsAdvertisement, BeoMozartError> {
+    if variant != MdnsVariant::Control && backend != MdnsBackend::Avahi {
+        return Err(BeoMozartError::Mdns(format!(
+            "mDNS variant {} needs MdnsBackend::Avahi",
+            variant.name()
+        )));
+    }
     if backend != MdnsBackend::MdnsSd {
         avahi::sweep(our_name);
         let probe = avahi::probe();
         match select_backend(backend, probe) {
-            Selection::Avahi { fallback } => match start_avahi(our_jid, our_name) {
+            Selection::Avahi { fallback } => match start_avahi(our_jid, our_name, variant) {
                 Ok(publishers) => {
                     info!("mDNS: using avahi-publish-service");
                     return Ok(MdnsAdvertisement {
@@ -418,11 +623,15 @@ pub fn advertise_services_with(
 }
 
 /// Check the arguments and start the two avahi publishers.
-fn start_avahi(our_jid: &str, our_name: &str) -> Result<avahi::AvahiPublishers, String> {
+fn start_avahi(
+    our_jid: &str,
+    our_name: &str,
+    variant: MdnsVariant,
+) -> Result<avahi::AvahiPublishers, String> {
     avahi::check_publisher_arg(our_jid).map_err(|e| format!("JID: {e}"))?;
     avahi::check_publisher_arg(our_name).map_err(|e| format!("name: {e}"))?;
     avahi::AvahiPublishers::start(
-        avahi::avahi_publish_commands(our_jid, our_name),
+        avahi::avahi_publish_commands(our_jid, our_name, variant)?,
         avahi::SETTLE,
     )
 }
@@ -437,7 +646,11 @@ fn start_avahi(our_jid: &str, our_name: &str) -> Result<avahi::AvahiPublishers, 
 /// - it belongs to the same real uid and runs `avahi-publish-service`;
 /// - it publishes one of the two instances the avahi backend uses: a
 ///   `_beocore._tcp` instance whose name starts with `9999.0000001.`, or the
-///   `_bangolufsen._tcp` instance `<our_name>-<digits>`;
+///   `_bangolufsen._tcp` instance `<our_name>-<digits>`; or one of the two
+///   shapes that only a test-only [`MdnsVariant`] run publishes: a
+///   `_beocore._tcp` instance `<our_name>-<digits>`, or the
+///   `_bangolufsen._tcp` instance `<slug>-mdns` (`slug` = `our_name`
+///   lower-cased, spaces replaced by hyphens);
 /// - when its environment holds `BEO_MOZART_AVAHI_OWNER=<pid>` (set by this
 ///   library): its parent is not that pid, so its owner has ended. The
 ///   publishers of a running program are never touched;
@@ -449,58 +662,36 @@ pub fn sweep_stale_publishers(our_name: &str) -> usize {
     avahi::sweep(our_name)
 }
 
-/// Build the two [`ServiceInfo`] entries registered by [`advertise_services`]:
-/// `_beocore._tcp` (instance = JID, port 5222) and `_bangolufsen._tcp`
-/// (instance = `<name>-mdns`, port 80), both on the same derived hostname.
-fn build_service_infos(our_jid: &str, our_name: &str) -> Result<[ServiceInfo; 2], BeoMozartError> {
-    let slug = our_name.to_lowercase().replace(' ', "-");
-    let hostname = format!("{}.local.", slug);
-
-    let beocore_props: HashMap<String, String> = build_beocore_txt_records(our_jid, our_name)
-        .into_iter()
-        .collect();
-    let beocore = service_info(
-        "_beocore._tcp.local.",
-        our_jid,
-        &hostname,
-        5222,
-        beocore_props,
-    )?;
-
-    let bo_props: HashMap<String, String> = build_bangolufsen_txt_records(our_jid, our_name)
-        .into_iter()
-        .collect();
-    let bo_instance = format!("{}-mdns", slug);
-    let bangolufsen = service_info(
-        "_bangolufsen._tcp.local.",
-        &bo_instance,
-        &hostname,
-        80,
-        bo_props,
-    )?;
-
-    Ok([beocore, bangolufsen])
+/// Build the two [`ServiceInfo`] entries the mdns-sd backend registers from
+/// `spec`, the same records the avahi backend publishes: `_beocore._tcp`
+/// (instance = JID, port 5222) and `_bangolufsen._tcp` (instance =
+/// `<name>-<run id>`, port 80, no `jid` key), the TXT pairs in the order of
+/// the record, both on `hostname`.
+fn build_service_infos(
+    spec: &ServiceSpec,
+    hostname: &str,
+) -> Result<[ServiceInfo; 2], BeoMozartError> {
+    Ok([
+        service_info(&spec.beocore, hostname)?,
+        service_info(&spec.bangolufsen, hostname)?,
+    ])
 }
 
 /// The only place a [`ServiceInfo`] is constructed in this crate.
-fn service_info(
-    service_type: &str,
-    instance: &str,
-    hostname: &str,
-    port: u16,
-    properties: HashMap<String, String>,
-) -> Result<ServiceInfo, BeoMozartError> {
+fn service_info(record: &ServiceRecord, hostname: &str) -> Result<ServiceInfo, BeoMozartError> {
     ServiceInfo::new(
-        service_type,
-        instance,
+        &format!("{}.local.", record.service_type),
+        &record.instance,
         hostname,
         // In mdns-sd 0.20 an empty string is an EMPTY address set. Only
         // `enable_addr_auto()` makes the daemon fill in the host's interface
         // addresses at registration and keep them current. Without it
         // `register()` succeeds but nothing is ever announced.
         "",
-        port,
-        properties,
+        record.port,
+        // A slice of pairs keeps the order and drops a repeated key; a
+        // `HashMap` would publish the keys in random order.
+        record.txt.as_slice(),
     )
     .map(|info| info.enable_addr_auto())
     .map_err(|e| BeoMozartError::Mdns(e.to_string()))
@@ -645,6 +836,30 @@ mod tests {
         }
     }
 
+    /// The published `_bangolufsen._tcp` record has no `jid` key, and
+    /// `build_bangolufsen_txt_records` returns exactly its keys.
+    #[test]
+    fn test_build_bangolufsen_txt_records_matches_the_published_keys() {
+        let records = build_bangolufsen_txt_records(TEST_JID, "Test Name");
+        let keys: Vec<&str> = records.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "wa", "ua", "tn", "sr", "sn", "pp", "in", "hr", "fv", "fn", "fb", "ea", "cf", "bu",
+                "ba"
+            ]
+        );
+        assert!(!keys.contains(&"jid"));
+        let spec = ServiceSpec::new(TEST_JID, "Test Name", 12345678, MdnsVariant::Control);
+        let published: Vec<&str> = spec
+            .bangolufsen
+            .txt
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(keys, published);
+    }
+
     #[test]
     fn test_build_bangolufsen_txt_records_values() {
         let records = build_bangolufsen_txt_records("test@jid", "TestName");
@@ -660,13 +875,88 @@ mod tests {
         assert_eq!(find("tn"), Some("9999"), "tn must be 9999");
     }
 
+    // ── MdnsVariant tests ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_variant_from_name_is_exact_and_round_trips() {
+        for variant in MdnsVariant::ALL {
+            assert_eq!(MdnsVariant::from_name(variant.name()), Some(variant));
+        }
+        assert_eq!(
+            MdnsVariant::from_name("beocore-no-jid"),
+            Some(MdnsVariant::BeocoreNoJid)
+        );
+        // No trimming and no case folding inside the library.
+        for bad in ["CONTROL", "Control", " control", "control ", "", "bogus"] {
+            assert_eq!(MdnsVariant::from_name(bad), None, "{bad:?}");
+        }
+        let names: Vec<&str> = MdnsVariant::ALL.iter().map(|v| v.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "control",
+                "beocore-instance-name",
+                "beocore-no-jid",
+                "beocore-jid-mismatch",
+                "bangolufsen-instance-mdns",
+                "bangolufsen-jid",
+            ]
+        );
+    }
+
+    /// A non-control variant needs the avahi backend; the refusal happens
+    /// before the sweep and before any publisher starts.
+    #[test]
+    fn test_variant_with_other_backend_is_refused_before_anything_starts() {
+        for backend in [MdnsBackend::MdnsSd, MdnsBackend::Auto] {
+            let err = advertise_services_with_variant(
+                TEST_JID,
+                "Test Name",
+                backend,
+                MdnsVariant::BeocoreNoJid,
+            )
+            .expect_err("a variant must be refused for a backend other than Avahi");
+            let text = err.to_string();
+            assert!(matches!(err, BeoMozartError::Mdns(_)), "{text}");
+            assert!(text.contains("beocore-no-jid"), "{text}");
+            assert!(text.contains("MdnsBackend::Avahi"), "{text}");
+        }
+    }
+
+    #[test]
+    fn test_mismatch_jid_stays_in_the_family_and_differs() {
+        assert_eq!(
+            mismatch_jid(12345678),
+            "9999.0000001.62345678@products.bang-olufsen.com"
+        );
+        assert_ne!(mismatch_jid(12345678), TEST_JID);
+        // The run id wraps inside the 8-digit range.
+        assert_eq!(
+            mismatch_jid(99_999_999),
+            "9999.0000001.49999999@products.bang-olufsen.com"
+        );
+        for run_id in [0, 1, 50_000_000, 99_999_999] {
+            let jid = mismatch_jid(run_id);
+            assert!(jid.starts_with("9999.0000001."), "{jid}");
+            assert!(jid.ends_with("@products.bang-olufsen.com"), "{jid}");
+            assert_ne!(
+                jid,
+                format!("9999.0000001.{run_id}@products.bang-olufsen.com")
+            );
+        }
+    }
+
     // ── ServiceInfo construction tests ──────────────────────────
 
     const TEST_JID: &str = "9999.0000001.12345678@products.bang-olufsen.com";
 
+    fn control_spec() -> ServiceSpec {
+        ServiceSpec::new(TEST_JID, "Test Name", 12345678, MdnsVariant::Control)
+    }
+
     #[test]
     fn test_service_infos_have_addresses_or_addr_auto() {
-        let infos = build_service_infos(TEST_JID, "Test Name").unwrap();
+        let infos = build_service_infos(&control_spec(), "test-name.local.").unwrap();
         for info in &infos {
             assert!(
                 info.is_addr_auto() || !info.get_addresses().is_empty(),
@@ -679,15 +969,18 @@ mod tests {
 
     #[test]
     fn test_service_infos_types_ports_hostname_and_jid() {
-        let infos = build_service_infos(TEST_JID, "Test Name").unwrap();
+        let infos = build_service_infos(&control_spec(), "test-name.local.").unwrap();
         assert_eq!(infos[0].get_type(), "_beocore._tcp.local.");
         assert_eq!(infos[0].get_port(), 5222);
         assert_eq!(infos[1].get_type(), "_bangolufsen._tcp.local.");
         assert_eq!(infos[1].get_port(), 80);
         for info in &infos {
             assert_eq!(info.get_hostname(), "test-name.local.");
-            assert_eq!(info.get_property_val_str("jid"), Some(TEST_JID));
         }
+        // The `_beocore._tcp` record carries the jid key, the
+        // `_bangolufsen._tcp` record does not.
+        assert_eq!(infos[0].get_property_val_str("jid"), Some(TEST_JID));
+        assert_eq!(infos[1].get_property_val_str("jid"), None);
         // mdns-sd DNS-escapes dots inside the instance label.
         let escaped_jid = TEST_JID.replace('.', "\\.");
         assert!(
@@ -695,7 +988,45 @@ mod tests {
             "fullname: {}",
             infos[0].get_fullname()
         );
-        assert!(infos[1].get_fullname().starts_with("test-name-mdns"));
+        assert!(
+            infos[1].get_fullname().starts_with("Test Name-12345678."),
+            "fullname: {}",
+            infos[1].get_fullname()
+        );
+    }
+
+    /// Both backends build their records from one `ServiceSpec`, so the
+    /// avahi arguments and the mdns-sd `ServiceInfo`s agree record by record:
+    /// service type, instance, port and the TXT pairs in the same order.
+    /// A change to either mapping that makes one backend publish something
+    /// else (a different instance, a reordered or extra TXT key) fails here.
+    #[test]
+    fn test_backends_publish_the_same_records() {
+        let spec = control_spec();
+        let avahi_args = avahi::avahi_publish_args(&spec);
+        let infos = build_service_infos(&spec, "test-name.local.").unwrap();
+        assert_eq!(avahi_args.len(), infos.len());
+        for (args, info) in avahi_args.iter().zip(infos.iter()) {
+            let (instance, service_type, port, txt) = (&args[0], &args[1], &args[2], &args[3..]);
+            assert_eq!(info.get_type(), format!("{service_type}.local."));
+            assert_eq!(info.get_port().to_string(), *port);
+            assert_eq!(
+                info.get_fullname(),
+                format!("{}.{service_type}.local.", instance.replace('.', "\\.")),
+                "instance of {service_type}"
+            );
+            let published: Vec<String> = info
+                .get_properties()
+                .iter()
+                .map(|p| format!("{}={}", p.key(), p.val_str()))
+                .collect();
+            assert_eq!(published, txt, "TXT pairs of {service_type}");
+        }
+        // The shape the speakers connected to in the live matrix.
+        assert_eq!(avahi_args[0][0], TEST_JID);
+        assert_eq!(avahi_args[1][0], "Test Name-12345678");
+        assert!(infos[0].get_property_val_str("jid").is_some());
+        assert!(infos[1].get_property_val_str("jid").is_none());
     }
 
     // ── Backend selection tests ──────────────────────────────────────────
@@ -751,6 +1082,16 @@ mod tests {
     }
 
     // ── MdnsAdvertisement withdrawal tests ────────────────────────────────
+
+    /// A one-key record of a test service type that no B&O speaker reacts to.
+    fn test_record(service_type: &'static str, instance: &str) -> ServiceRecord {
+        ServiceRecord {
+            service_type,
+            port: 5222,
+            instance: instance.to_string(),
+            txt: vec![("node".to_string(), "test".to_string())],
+        }
+    }
 
     /// Poll `daemon` until its thread has exited (or `within` elapses).
     fn daemon_is_shut_down(daemon: &ServiceDaemon, within: Duration) -> bool {
@@ -830,11 +1171,11 @@ mod tests {
 
         let daemon = ServiceDaemon::new().unwrap();
         loopback_only(&daemon);
-        let props: HashMap<String, String> = [("node".to_string(), "test".to_string())]
-            .into_iter()
-            .collect();
-        let info =
-            service_info(ty, &instance, "beo-mozart-goodbye-test.local.", 5222, props).unwrap();
+        let info = service_info(
+            &test_record("_beomozarttest._tcp", &instance),
+            "beo-mozart-goodbye-test.local.",
+        )
+        .unwrap();
         daemon.register(info).unwrap();
         let advertisement = MdnsAdvertisement::from_daemon(daemon);
 
@@ -879,15 +1220,9 @@ mod tests {
         use mdns_sd::DaemonEvent;
 
         let instance = format!("beo-mozart-test-{}", std::process::id());
-        let props: HashMap<String, String> = [("node".to_string(), "test".to_string())]
-            .into_iter()
-            .collect();
         let info = service_info(
-            "_beomozarttest._tcp.local.",
-            &instance,
+            &test_record("_beomozarttest._tcp", &instance),
             "beo-mozart-test.local.",
-            5222,
-            props,
         )
         .unwrap();
 

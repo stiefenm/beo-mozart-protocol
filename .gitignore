@@ -11,3 +11,6 @@ obsidian/
 
 # mdBook build output
 book/book/
+
+# Room recordings from live tests must never be committed
+*.wav

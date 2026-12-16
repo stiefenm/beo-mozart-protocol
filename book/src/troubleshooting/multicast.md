@@ -78,7 +78,7 @@ This confirms the probe's positive case on these two devices in this network sta
 curl -s http://192.168.1.10/api/v1/state/power
 ```
 
-The REST API listens on port 80. The values seen so far are `networkStandby` and `on` (see [TESTING.md](https://github.com/stiefenm/beo-mozart-protocol/blob/main/TESTING.md) for the hardware record). A reply shows the speaker is reachable by unicast. Whether a speaker in `networkStandby` answers the probe has not been established. If REST answers but the probe finds no responder, follow up with the host firewall cross-check below.
+The REST API listens on port 80. The values seen so far are `networkStandby` and `on` (see [TESTING.md](https://github.com/stiefenm/beo-mozart-protocol/blob/main/TESTING.md) for the hardware record). A reply shows the speaker is reachable by unicast. A speaker in `networkStandby` answered the probe on 2026-12-09 (observed: a Beosound Emerge 2738 and a Beosound Level 6476, firmware 6.5.0.26, each listed by `beo-discover probe --timeout 8` after a 180 s settle that began once the speaker read `networkStandby` following `PUT /api/v1/state/standby`, in 5 of 5 cycles; see [Session Flow, section 18](../protocols/session-flow.md#18-session-start-timing)). After longer standby periods it has not been established. If REST answers but the probe finds no responder, follow up with the host firewall cross-check below.
 
 ## Host firewall
 
@@ -111,7 +111,7 @@ mDNS (224.0.0.251) and PTP (224.0.0.107) use link-local multicast groups. They a
 Failures in which a speaker on WLAN answered unicast but not multicast queries have been seen, but no single network setting has been isolated as the cause. Reports with the network equipment involved are welcome through the issue forms.
 
 **Q: Does the Level stay reachable over a long standby?**
-On 2026-12-02 the Level was reported to drop off the WLAN in network standby (ping and REST failed). A 7-minute check later that day did not reproduce this. Longer periods are untested.
+On 2026-12-02 the Level was reported to drop off the WLAN in network standby (ping and REST failed). A 7-minute check later that day did not reproduce this. On 2026-12-09 the Level (and the Emerge) stayed reachable by the probe and by REST after a 180 s settle in `networkStandby` (entered by a REST standby request) in 5 of 5 cycles each ([Session Flow, section 18](../protocols/session-flow.md#18-session-start-timing)). Longer periods are untested.
 
 **Q: Does a host firewall drop the probe's unicast replies in practice?**
 The reply path suggests it can (see [Host firewall](#host-firewall)), but no such case has been captured.

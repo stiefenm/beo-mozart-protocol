@@ -1,8 +1,9 @@
 [package]
 name = "beo-tools"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
+license = "MIT OR Apache-2.0"
 description = "CLI tools for B&O Mozart platform: discovery, streaming, pcap analysis, live sniffing"
 
 [features]
@@ -22,6 +23,11 @@ required-features = ["codec-lc3plus"]
 [[test]]
 name = "stream_signals"
 path = "tests/stream_signals.rs"
+required-features = ["codec-lc3plus"]
+
+[[test]]
+name = "stream_timing"
+path = "tests/stream_timing.rs"
 required-features = ["codec-lc3plus"]
 
 [[bin]]
